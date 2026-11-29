@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Connection } from './client.ts'
+import type { Env } from './env.ts'
 import { CliError, EXIT, usage } from './errors.ts'
 
 /**
@@ -98,18 +99,18 @@ function writeJson(path: string, value: unknown): void {
 /* ------------------------------------------------------------------ */
 /* Credentials                                                         */
 
-function credentialsPath(env: NodeJS.ProcessEnv): string {
+function credentialsPath(env: Env): string {
   const base = env.DOOP_CONFIG_DIR ?? join(env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'doop')
   return join(base, 'credentials.json')
 }
 
-function readCredentials(env: NodeJS.ProcessEnv): Credentials {
+function readCredentials(env: Env): Credentials {
   return readJson<Credentials>(credentialsPath(env)) ?? { servers: {} }
 }
 
 /** The credentials file is never readable by anyone else, from the moment it exists: its
  *  directory is made private and the file is created with its mode, not narrowed afterwards. */
-function writeCredentials(env: NodeJS.ProcessEnv, credentials: Credentials): string {
+function writeCredentials(env: Env, credentials: Credentials): string {
   const path = credentialsPath(env)
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   writeFileSync(path, `${JSON.stringify(credentials, null, 2)}\n`, { mode: 0o600 })
@@ -118,7 +119,7 @@ function writeCredentials(env: NodeJS.ProcessEnv, credentials: Credentials): str
   return path
 }
 
-export function saveKey(env: NodeJS.ProcessEnv, server: string, key: string, minted = false): string {
+export function saveKey(env: Env, server: string, key: string, minted = false): string {
   const credentials = readCredentials(env)
   credentials.servers[server] = { key, ...(minted ? { minted } : {}) }
   credentials.current = server
@@ -126,12 +127,12 @@ export function saveKey(env: NodeJS.ProcessEnv, server: string, key: string, min
 }
 
 /** The key saved for `server`, if any. */
-export function savedKey(env: NodeJS.ProcessEnv, server: string): { key: string; minted?: boolean } | undefined {
+export function savedKey(env: Env, server: string): { key: string; minted?: boolean } | undefined {
   return readCredentials(env).servers[server]
 }
 
 /** Forgets the key saved for `server` and answers what it was. */
-export function forgetKey(env: NodeJS.ProcessEnv, server: string): { key: string; minted?: boolean } | undefined {
+export function forgetKey(env: Env, server: string): { key: string; minted?: boolean } | undefined {
   const credentials = readCredentials(env)
   const saved = credentials.servers[server]
   if (!saved) return undefined
@@ -150,7 +151,7 @@ export function normalizeServer(raw: string): string {
 }
 
 /** The harness this runs under, as the name people on the canvas see beside the work. */
-function detectAgentName(env: NodeJS.ProcessEnv): string {
+function detectAgentName(env: Env): string {
   if (env.CLAUDECODE) return 'Claude'
   if (env.CURSOR_AGENT) return 'Cursor'
   if (env.GEMINI_CLI) return 'Gemini'
@@ -159,7 +160,7 @@ function detectAgentName(env: NodeJS.ProcessEnv): string {
 }
 
 /** The name people see beside the work: `--agent`, `DOOP_AGENT_NAME`, else the harness's. */
-export function resolveAgentName(env: NodeJS.ProcessEnv, options: { agent?: string }): string {
+export function resolveAgentName(env: Env, options: { agent?: string }): string {
   return options.agent ?? env.DOOP_AGENT_NAME ?? detectAgentName(env)
 }
 
@@ -171,12 +172,12 @@ export interface ConnectionOptions {
 }
 
 /** A key that came with the command and belongs to no server: `--key`, else the environment. */
-function looseKey(env: NodeJS.ProcessEnv, options: ConnectionOptions): string | undefined {
+function looseKey(env: Env, options: ConnectionOptions): string | undefined {
   return options.key ?? (env.DOOP_API_KEY || env.DOOP_KEY || undefined)
 }
 
 /** The server its holder pointed a loose key at: `--server`, `DOOP_SERVER`, else doop.design. */
-export function pointedServer(env: NodeJS.ProcessEnv, options: ConnectionOptions): string {
+export function pointedServer(env: Env, options: ConnectionOptions): string {
   return normalizeServer(options.server ?? (env.DOOP_SERVER || undefined) ?? DEFAULT_SERVER)
 }
 
@@ -184,7 +185,7 @@ export function pointedServer(env: NodeJS.ProcessEnv, options: ConnectionOptions
  *  config says nothing), so signing in to another server later does not move it. Outside one,
  *  a key in the environment goes where it was pointed, and only without one is it the server
  *  last signed in to. */
-export function resolveServer(env: NodeJS.ProcessEnv, options: ConnectionOptions, project: Project | null): string {
+export function resolveServer(env: Env, options: ConnectionOptions, project: Project | null): string {
   const named = options.server ?? (env.DOOP_SERVER || undefined)
   if (named) return normalizeServer(named)
   if (project) return normalizeServer(project.config.server ?? DEFAULT_SERVER)
@@ -199,7 +200,7 @@ export function resolveServer(env: NodeJS.ProcessEnv, options: ConnectionOptions
  * repository, a canvas URL handed to `doop link`): that would hand an account's key to
  * whoever wrote the file. Where a saved key is used in its place, the connection says so.
  */
-export function resolveConnection(env: NodeJS.ProcessEnv, options: ConnectionOptions, server: string): Connection {
+export function resolveConnection(env: Env, options: ConnectionOptions, server: string): Connection {
   const loose = looseKey(env, options)
   const pointedAt = pointedServer(env, options)
   const saved = readCredentials(env).servers[server]?.key
