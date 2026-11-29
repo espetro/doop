@@ -1,4 +1,4 @@
-import { bool, cleanEnv, EnvMissingError, makeExactValidator, port, str } from 'envalid'
+import { bool, cleanEnv, makeExactValidator, port, str } from 'envalid'
 import type { ReporterOptions } from 'envalid'
 import { createHash } from 'node:crypto'
 import {
@@ -362,7 +362,8 @@ function presentVars(source: NodeJS.ProcessEnv): Record<string, string> {
 function reporter({ errors }: ReporterOptions<unknown>): void {
   const lines = Object.entries(errors).map(([key, error]) => {
     if (!(error instanceof Error)) return `  ${key}: invalid`
-    if (error instanceof EnvMissingError) return `  ${key}: missing${error.message ? ` (${error.message})` : ''}`
+    /* discriminant on the name envalid stamps, not the class object itself */
+    if (error.name === 'EnvMissingError') return `  ${key}: missing${error.message ? ` (${error.message})` : ''}`
     return `  ${key}: ${error.message}`
   })
   if (lines.length) throw new Error(`Invalid environment configuration:\n${lines.join('\n')}`)
