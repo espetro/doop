@@ -1,6 +1,6 @@
 import { env } from './env.ts'
 import { fetchPinnedPublicUrl, parsePublicHttpUrl } from './publicUrl.ts'
-import type { RequestInit as UndiciRequestInit } from 'undici'
+import type { RequestInit as UndiciRequestInit } from 'undici/types/fetch'
 
 /**
  * The only way a request reaches a custom provider. Every other model
