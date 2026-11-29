@@ -11,6 +11,7 @@ import {
   cliMachineName,
   type CliConnectRequest,
 } from '../../shared/cliConnect.ts'
+import type { Env } from './env.ts'
 import { CliError, EXIT } from './errors.ts'
 
 /**
@@ -43,7 +44,7 @@ function say(line: string): void {
 /** Opens `url` in the person's browser, if this machine has one to open. `BROWSER=none`
  *  says not to, as it does for other tools. No shell is involved on any platform: the
  *  link's `&` separators would be read by one as the end of the command. */
-function openBrowser(url: string, env: NodeJS.ProcessEnv): void {
+function openBrowser(url: string, env: Env): void {
   if (env.BROWSER === 'none') return
   const [command, ...args] =
     process.platform === 'darwin'
@@ -173,7 +174,7 @@ function listen(): Promise<Server | null> {
   })
 }
 
-export async function browserLogin(server: string, env: NodeJS.ProcessEnv, noBrowser: boolean): Promise<SignedIn> {
+export async function browserLogin(server: string, env: Env, noBrowser: boolean): Promise<SignedIn> {
   /* nobody is there to approve in a pipeline, and waiting five minutes for them stalls it */
   if (env.CI)
     throw new CliError(

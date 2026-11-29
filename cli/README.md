@@ -10,6 +10,10 @@ npm install -g @doop-design/cli     # or: bun add -g, pnpm add -g
 
 Or run it without installing: `npx @doop-design/cli <command>`. Needs Node 20 or newer.
 
+Building from this repository, `bun run build:cli:native` compiles the same CLI to a single
+native executable with [scriptc](https://github.com/vercel-labs/scriptc) — no Node.js needed
+where it runs. It lands in `public/cli/doop` next to the bundled `doop.mjs`.
+
 ## Use
 
 ```bash

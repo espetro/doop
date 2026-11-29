@@ -1,4 +1,5 @@
 import { callJson, type Connection, type ToolResult } from './client.ts'
+import type { Env } from './env.ts'
 import { CliError, EXIT, usage } from './errors.ts'
 import { findProject, projectPath, resolveConnection, resolveServer, slugOf, type Project } from './project.ts'
 
@@ -111,7 +112,7 @@ export interface FrameRef {
 export interface Context {
   flags: Flags
   args: string[]
-  env: NodeJS.ProcessEnv
+  env: Env
   cwd: string
   project: Project | null
   readonly connection: Connection
@@ -127,7 +128,7 @@ export interface Context {
   feedback: string[]
 }
 
-export function createContext(flags: Flags, args: string[], env: NodeJS.ProcessEnv, cwd: string): Context {
+export function createContext(flags: Flags, args: string[], env: Env, cwd: string): Context {
   const project = findProject(cwd)
   let connection: Connection | undefined
   let canvas: Promise<CanvasInfo> | undefined
