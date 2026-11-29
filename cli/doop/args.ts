@@ -52,5 +52,6 @@ export function parseCommandLine(argv: string[]): { flags: Flags; positionals: s
     words.push(word)
   }
   const { values, positionals } = parseArgs({ args: words, options: OPTIONS, allowPositionals: true, strict: true })
-  return { flags: values, positionals: positionals.map((word) => ids.get(word) ?? word) }
+  /* the spread widens parseArgs' exact `values` shape into the Flags record callers read */
+  return { flags: { ...values }, positionals: positionals.map((word) => ids.get(word) ?? word) }
 }
