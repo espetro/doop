@@ -45,14 +45,14 @@ function say(line: string): void {
  *  link's `&` separators would be read by one as the end of the command. */
 function openBrowser(url: string, env: NodeJS.ProcessEnv): void {
   if (env.BROWSER === 'none') return
-  const [command, ...args] =
+  const argv: string[] =
     process.platform === 'darwin'
       ? ['open', url]
       : process.platform === 'win32'
         ? ['rundll32', 'url.dll,FileProtocolHandler', url]
         : ['xdg-open', url]
   try {
-    const child = spawn(command ?? 'open', args, { stdio: 'ignore', detached: true })
+    const child = spawn(argv[0] ?? 'open', argv.slice(1), { stdio: 'ignore', detached: true })
     /* no browser to open is not a failure: the link was printed */
     child.on('error', () => {})
     child.unref()
