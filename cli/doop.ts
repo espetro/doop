@@ -32,6 +32,11 @@ import { wait } from './doop/wait.ts'
 /* set by the build; absent when the source is run directly */
 declare const DOOP_CLI_VERSION: string | undefined
 
+function cliVersion(): string {
+  if (typeof DOOP_CLI_VERSION !== 'undefined') return DOOP_CLI_VERSION
+  return process.env.DOOP_CLI_VERSION ?? 'dev'
+}
+
 interface Command {
   run(context: Context): Promise<Outcome>
   summary: string
@@ -188,7 +193,7 @@ async function main(): Promise<number> {
     const { flags, positionals } = parse(argv)
     const [name, ...args] = positionals
     if (flags.version) {
-      console.log(typeof DOOP_CLI_VERSION === 'undefined' ? 'dev' : DOOP_CLI_VERSION)
+      console.log(cliVersion())
       return 0
     }
     if (!name || name === 'help') {
