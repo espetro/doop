@@ -1,6 +1,6 @@
 {
   "name": "@doop-design/cli",
-  "version": "0.16.0",
+  "version": "0.17.0-beta.1",
   "description": "Design on a Doop canvas from a shell: frames and components as local files, for coding agents and CI.",
   "keywords": [
     "doop",
