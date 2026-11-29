@@ -272,7 +272,7 @@ async function pushOne(
                 ? { description: meta.description ?? '' }
                 : {}),
               ...(JSON.stringify(meta.props ?? []) !== JSON.stringify(tracked.meta.props ?? [])
-                ? { props: meta.props ?? [] }
+                ? { props: (meta.props ?? []) as string[] }
                 : {}),
             }
           : {}),

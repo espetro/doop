@@ -62,7 +62,8 @@ function same(file: Token, canvas: Token): boolean {
     JSON.stringify(
       Object.entries(token.themes ?? {})
         .map(([theme, value]) => [theme, String(value)])
-        .sort(),
+        /* explicit comparator: identical to the default ToString ordering */
+        .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0)),
     )
   return (
     String(file.value) === String(canvas.value) &&
