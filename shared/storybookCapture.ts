@@ -174,10 +174,14 @@ export async function storybookPage(command: StoryCommand): Promise<StoryAnswer>
     }
     const parameters = story.parameters ?? {}
     const docs = record(record(parameters.docs).description)
-    const description =
-      (typeof docs.component === 'string' && docs.component) ||
-      (typeof parameters.componentSubtitle === 'string' && parameters.componentSubtitle) ||
-      undefined
+    /* each candidate stays `string | undefined`; an empty one means 'no description',
+       same as the `||` it replaces */
+    const docsComponent = typeof docs.component === 'string' && docs.component ? docs.component : undefined
+    const componentSubtitle =
+      typeof parameters.componentSubtitle === 'string' && parameters.componentSubtitle
+        ? parameters.componentSubtitle
+        : undefined
+    const description = docsComponent ?? componentSubtitle
     /* a dark theme: a `theme` global with a dark item, else the backgrounds addon's dark */
     const globalTypes = store.projectAnnotations?.globalTypes ?? {}
     let dark: StoryMeta['dark']
