@@ -2,7 +2,9 @@ import dns from 'node:dns/promises'
 import net from 'node:net'
 import type { LookupFunction } from 'node:net'
 import type { Page } from 'puppeteer-core'
-import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici'
+import { Agent, fetch as undiciFetch } from 'undici'
+/* undici's index types do not re-export RequestInit; it lives in types/fetch */
+import type { RequestInit as UndiciRequestInit } from 'undici/types/fetch'
 import { env } from './env.ts'
 
 export interface PublicAddress {
