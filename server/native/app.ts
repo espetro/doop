@@ -471,11 +471,18 @@ app.onError((error, c) => {
 
 app.get('/healthz', (c) => c.json({ ok: true, native: true }))
 
+const escapeHtml = (value: string): string =>
+  value.replace(
+    /[&<>"']/g,
+    (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char,
+  )
+
 app.get('/cli/connect', (c) => {
   const request = parseCliConnectQuery(c.req.url.split('?')[1] ?? '')
   if (!request) return c.text('this link is not from the doop CLI', 400)
+  const name = escapeHtml(request.name)
   return c.html(
-    `<!doctype html><meta charset="utf-8"><title>Approve doop CLI</title><body style="font:16px system-ui;margin:12vh auto;max-width:32em"><h1>Approve doop CLI</h1><p>Allow <b>${request.name}</b> to act on this local native Doop server?</p><form method="post" action="/api/cli/connect"><input type="hidden" name="state" value="${request.state}"><input type="hidden" name="challenge" value="${request.challenge}"><input type="hidden" name="name" value="${request.name}">${request.port ? `<input type="hidden" name="port" value="${request.port}">` : ''}<button autofocus style="font-size:18px;padding:.6em 1em">Approve</button></form><script>document.forms[0]?.submit()</script>`,
+    `<!doctype html><meta charset="utf-8"><title>Approve doop CLI</title><body style="font:16px system-ui;margin:12vh auto;max-width:32em"><h1>Approve doop CLI</h1><p>Allow <b>${name}</b> to act on this local native Doop server?</p><form method="post" action="/api/cli/connect"><input type="hidden" name="state" value="${escapeHtml(request.state)}"><input type="hidden" name="challenge" value="${escapeHtml(request.challenge)}"><input type="hidden" name="name" value="${name}">${request.port ? `<input type="hidden" name="port" value="${request.port}">` : ''}<button autofocus style="font-size:18px;padding:.6em 1em">Approve</button></form>`,
   )
 })
 
@@ -490,6 +497,12 @@ app.post('/api/cli/connect', async (c) => {
   if (!request) return c.json({ error: 'this link is not from the doop CLI' }, 400)
   const code = db.createCliCode(`doop CLI on ${request.name}`, request.challenge)
   const url = cliCallbackURL(request, code)
+  const browserForm = c.req.header('accept')?.includes('text/html') === true
+  if (browserForm && url) return c.redirect(url, 303)
+  if (browserForm)
+    return c.html(
+      `<!doctype html><meta charset="utf-8"><title>Finish doop CLI sign-in</title><body style="font:16px system-ui;margin:12vh auto;max-width:32em"><h1>Finish doop CLI sign-in</h1><p>Copy this code into the terminal waiting for sign-in:</p><p><code style="display:block;font:22px ui-monospace,monospace;padding:1em;border:1px solid #ccc;border-radius:8px;user-select:all">${escapeHtml(code)}</code></p>`,
+    )
   return c.json(url ? { url } : { code })
 })
 
