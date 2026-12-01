@@ -1871,7 +1871,8 @@ const canvasMeta = (canvas: NativeCanvas) => {
     frameCount: frames.length,
     ...(frames[0] ? { previewFrameId: frames[0].id } : {}),
     agents: [],
-    people: [{ id: webOwnerId, name: 'Local designer' }],
+    activeTasks: [],
+    people: [{ id: webOwnerId, name: 'Local designer', image: null }],
   }
 }
 
@@ -2250,7 +2251,7 @@ const jsonStub = (path: string, body: unknown) => {
     return denied ?? c.json(body)
   })
 }
-jsonStub('/api/workspaces', [])
+jsonStub('/api/workspaces', { workspaces: [], billing: { enabled: false } })
 jsonStub('/api/workspaces/current', null)
 jsonStub('/api/me/canvases', [])
 jsonStub('/api/shared-canvases', [])
@@ -2287,6 +2288,22 @@ app.all('/api/*', async (c) => {
   const headers = new Headers(c.req.raw.headers)
   headers.delete('host')
   headers.delete('content-length')
+  /* the fallback child derives its cookie name from its BETTER_AUTH_URL: on an
+     https origin better-auth reads `__Secure-better-auth.session_token`, while
+     the browser only ever carries the plain name the native server set. Send
+     both names so the child accepts the session regardless of which it expects. */
+  const cookieHeader = headers.get('cookie')
+  if (cookieHeader) {
+    const sessionPair = cookieHeader
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(`${SESSION_COOKIE}=`))
+    if (sessionPair && !cookieHeader.includes(`__Secure-${SESSION_COOKIE}=`))
+      headers.set(
+        'cookie',
+        `${cookieHeader}; __Secure-${SESSION_COOKIE}=${sessionPair.slice(SESSION_COOKIE.length + 1)}`,
+      )
+  }
   const method = c.req.method.toUpperCase()
   const body = method === 'GET' || method === 'HEAD' ? undefined : Buffer.from(await c.req.arrayBuffer())
   const response = await fetch(target, { method, headers, ...(body ? { body } : {}) })
