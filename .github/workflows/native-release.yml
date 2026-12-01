@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           version="${TAG#native-v}"
           stage="release/${version}-${{ matrix.asset }}"
-          mkdir -p "$stage/app-root/public/cli"
+          mkdir -p "$stage/app-root/public/cli" release-artifacts
           cp public/native/doopd "$stage/doopd"
           cp public/cli/doop "$stage/doop"
           find dist -name '*.map' -delete
