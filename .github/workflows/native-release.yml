@@ -16,9 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: blacksmith-12vcpu-macos-latest
             asset: macos-arm64
-          - os: ubuntu-24.04
+          - os: blacksmith-4vcpu-ubuntu-2404
             asset: linux-x64
     runs-on: ${{ matrix.os }}
     steps:
@@ -29,7 +29,7 @@ jobs:
           bun install --global --trust scriptc@0.4.17
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
       - name: Verify scriptc
-        run: scriptc --version
+        run: scriptc --version && uname -sm
       - name: Build the native server and CLI
         run: |
           bun run build:cli:native
