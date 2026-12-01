@@ -1,0 +1,61 @@
+# Benchmarks the scriptc-native server against upstream main on Linux, where the
+# harness can measure whole-process-tree CPU and RSS through /proc.
+name: Native benchmark
+
+on:
+  push:
+    branches: [beta/native-cli]
+  pull_request:
+    branches: [beta/native-cli]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+
+      - name: Check out upstream main
+        uses: actions/checkout@v4
+        with:
+          repository: doop-design/doop
+          ref: main
+          path: upstream-main
+
+      - name: Install upstream dependencies
+        working-directory: upstream-main
+        run: bun install
+
+      - name: Install scriptc
+        run: |
+          bun install --global --trust scriptc@0.4.17
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Verify scriptc
+        run: scriptc --version && uname -sm
+
+      - name: Build the native server
+        run: bun run build:native
+
+      - name: Run native vs upstream benchmark
+        run: |
+          node scripts/bench-native-vs-main.mjs \
+            --main-repo upstream-main \
+            --native-bin public/native/doopd \
+            --out bench-results \
+            --duration-ms 8000 \
+            --concurrency 16
+
+      - name: Add benchmark summary
+        run: cat bench-results/native-vs-main-benchmark.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-bench-results
+          path: bench-results/
+          if-no-files-found: error
