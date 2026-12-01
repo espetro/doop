@@ -17,6 +17,7 @@ declare global {
         guides: CanvasGuide[]
         selectedGuideId: string | null
         viewport: { x: number; y: number; zoom: number }
+        snapGuides: unknown[]
       }
       undo: () => Promise<void>
       redo: () => Promise<void>
@@ -68,13 +69,13 @@ describe.skipIf(!findBrowserPath())('rulers and guides', { timeout: 30_000 }, ()
     return req.continue()
   }
 
-  async function drag(from: [number, number], to: [number, number], { alt = false } = {}) {
+  async function drag(from: [number, number], to: [number, number], { mod = false } = {}) {
     await page.mouse.move(...from)
     await page.mouse.down()
-    if (alt) await page.keyboard.down('Alt')
+    if (mod) await page.keyboard.down('Control')
     await page.mouse.move(...to, { steps: 6 })
     await page.mouse.up()
-    if (alt) await page.keyboard.up('Alt')
+    if (mod) await page.keyboard.up('Control')
   }
   async function toggleRulers() {
     await page.keyboard.down('Shift')
@@ -204,7 +205,7 @@ describe.skipIf(!findBrowserPath())('rulers and guides', { timeout: 30_000 }, ()
     expect((await state()).guides).toEqual([{ id: expect.any(String), pageId: 'first', axis: 'v', at: 300 }])
   })
 
-  it('snaps a moved frame onto the guide, and Alt moves it freely', async () => {
+  it('snaps a moved frame onto the guide, and Ctrl moves it freely', async () => {
     await addGuide()
     /* the title sits just above the frame; 46px right puts the right edge at
        296, inside the snap distance of the guide at 300 */
@@ -214,13 +215,35 @@ describe.skipIf(!findBrowserPath())('rulers and guides', { timeout: 30_000 }, ()
     expect((await state()).frames[0]!.x).toBe(100)
     expect(await page.$$('[data-guide]')).toHaveLength(1)
 
-    /* 6px left leaves the right edge within reach of the guide: only Alt
-       keeps it there */
+    /* 6px left leaves the right edge within reach of the guide: only the mod
+       key held mid-drag keeps it there */
     const moved = screen(120, 40)
-    await drag(moved, [moved[0] - 6, moved[1]], { alt: true })
+    await drag(moved, [moved[0] - 6, moved[1]], { mod: true })
     await expect.poll(() => frame.x).toBe(94)
     const snapBack = screen(114, 40)
     await drag(snapBack, [snapBack[0] + 5, snapBack[1]])
+    await expect.poll(() => frame.x).toBe(100)
+  })
+
+  it('drops the snap and its guide the moment Ctrl goes down mid-drag, and takes them back when it comes up', async () => {
+    await addGuide()
+    /* 46px right puts the right edge at 296, inside the snap distance of the
+       guide at 300: held there, the frame sits on it with the guide showing */
+    const title = screen(70, 40)
+    await page.mouse.move(...title)
+    await page.mouse.down()
+    await page.mouse.move(title[0] + 46, title[1], { steps: 6 })
+    await expect.poll(async () => (await state()).frames[0]!.x).toBe(100)
+    expect((await state()).snapGuides).not.toHaveLength(0)
+    /* Ctrl alone, the pointer still: the frame lets go of the guide and goes
+       where the pointer put it, and the guide line goes with the snap */
+    await page.keyboard.down('Control')
+    await expect.poll(async () => (await state()).frames[0]!.x).toBe(96)
+    expect((await state()).snapGuides).toHaveLength(0)
+    await page.keyboard.up('Control')
+    await expect.poll(async () => (await state()).frames[0]!.x).toBe(100)
+    expect((await state()).snapGuides).not.toHaveLength(0)
+    await page.mouse.up()
     await expect.poll(() => frame.x).toBe(100)
   })
 
