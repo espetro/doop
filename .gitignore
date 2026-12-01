@@ -2,6 +2,8 @@ node_modules
 dist
 public/claude-extension
 public/cli
+public/native
+bench-results/
 cli/dist
 data
 data.*/

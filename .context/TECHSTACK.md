@@ -19,6 +19,11 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
 
 - Express 5.3 - HTTP server framework in `server/`: a rejected async handler reaches the error handlers, and route
   paths use path-to-regexp 8 syntax (a named wildcard, `/{*splat}`; no `?`, `(` or regex in a path string).
+- scriptc-native core (`server/native/`): a separate thin backend graph that scriptc compiles to one
+  static executable. It uses Hono with `TrieRouter`, `node:sqlite`, the CLI-facing stateless MCP
+  JSON-RPC contract, `/api/v1` frame documents, CLI sign-in, assets and websocket rooms. It is not
+  the production Express server and does not compile or host the browser/desktop/mobile UI platform
+  code; `docs/scriptc-native.md` holds its build, run and boundary contract.
 - React 18.3.1 - UI framework in `src/`.
 - Zustand 4.5.4 - client-side state management.
 - Element ids (`shared/elementId.ts`): anything outside a frame that points at an element
