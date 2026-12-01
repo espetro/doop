@@ -737,6 +737,7 @@ app.post('/api/auth/sign-up/email', async (c) => {
   if (password.length < 8) return authError(c, 400, 'PASSWORD_TOO_SHORT', 'password must be at least 8 characters')
   if (db.userByEmail(email)) return authError(c, 400, 'USER_ALREADY_EXISTS', 'a user with this email already exists')
   const user = db.createUser(name, email, passwordHash(password))
+  if (!db.listCanvasDocs().length) db.createCanvas('My first canvas')
   const session = issueSession(c, user.id)
   return c.json({ ...sessionPayload(session), token: session.token })
 })
