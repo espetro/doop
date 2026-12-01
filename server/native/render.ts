@@ -461,6 +461,8 @@ export async function renderFrameImage(
       )
       args = [
         '--no-first-run',
+        `--user-data-dir=${join(directory, 'profile')}`,
+        '--headless',
         '--disable-extensions',
         '--disable-gpu',
         '--print-to-pdf=' + outputPath,
@@ -475,6 +477,8 @@ export async function renderFrameImage(
       const quality = Math.min(100, Math.max(1, Math.round(options.quality ?? 90)))
       args = [
         '--no-first-run',
+        `--user-data-dir=${join(directory, 'profile')}`,
+        '--headless',
         '--disable-extensions',
         '--disable-gpu',
         '--hide-scrollbars',
