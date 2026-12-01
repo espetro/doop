@@ -88,8 +88,13 @@ anything beyond local development.
 - `/u/:token` and `/a/:id`: one-time local-file upload tickets and immutable asset reads.
 - `/room/:canvasId`: a websocket endpoint implemented directly on `node:http` upgrade sockets.
 - `/cli/doop` and `/cli/doop.mjs`: the CLI artifacts when they have been built.
-- Static files under `dist` are served when the web client has been built, but the full browser application's
-  production API contract is not part of the native backend yet.
+- Browser auth/session, `/api/me`, canvas/frame/page/token/component/asset/comment APIs and `/ws` presence for
+  the local browser client.
+- `/api/*` long-tail fallback: when `fallback/server.mjs` is present (release tarballs include it), the first
+  unimplemented API route lazily starts the bundled upstream server with the system `node` executable and
+  reverse-proxies the request. Native browser sessions are mirrored into that child through a loopback shared
+  secret, so better-auth accepts the same signed cookie. No libnode or Node runtime is packaged; without system
+  Node or the fallback bundle the route returns a structured 501.
 
 `bun run test:native` builds any missing native artifacts, starts the native server on a scratch database and
 checks the native CLI end to end: authentication, canvas creation, websocket handshake, frame push/pull,
@@ -101,11 +106,20 @@ needs a Chrome binary and may download `chrome-headless-shell` on first use.
 The native renderer is a proof, not the production renderer. It renders whole frames to PNG/JPG/PDF through
 Chrome's command line, but it has no browser pool, lease, recycle or wedge handling; every render pays a
 process startup. `inspect_frame` still returns frame metadata rather than DOM measurements, layer export is
-refused, multi-frame PDF export is refused, and component previews use the component's main frame when one
-exists or a simple stored-template sheet otherwise. Human feedback is represented as an empty queue;
-comments can be listed and answered. The production server's accounts, workspaces, permissions, billing,
-integrations, Postgres schema, agent runners, MCP SDK feature surface and browser-client realtime document
-protocol are not yet reproduced.
+explicitly unsupported, multi-frame PDF export is not implemented, and component previews use the component's
+main frame when one exists or a simple stored-template sheet otherwise. Human feedback is represented as an
+empty queue; comments can be listed and answered.
+
+The MCP endpoint exposes the full 69-tool upstream inventory. Load-bearing canvas, frame, token, page,
+comment, approval, version and local component operations run on the native SQLite store. External media,
+repository automation, workspace library publication and sparse component-instance overrides return explicit
+structured `unsupported` answers rather than fabricated data; see
+`docs/native-parity/evidence/mcp-tools.md` for the generated matrix.
+
+The hybrid fallback is intentionally lazy and best-effort. It preserves native startup/RSS when only the core
+canvas plane is used, but long-tail state lives in the fallback server's own embedded database rather than the
+native SQLite store. Identity is mirrored per session; canvas documents are not yet replicated between the two
+stores. Treat fallback-backed long-tail features as compatibility behavior, not as the load-bearing data plane.
 
 These boundaries are architectural rather than a preference for a second backend: the native program should
 grow by moving small, typed pieces of production behavior behind shared contracts, while packages with no

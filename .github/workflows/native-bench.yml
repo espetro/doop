@@ -39,14 +39,30 @@ jobs:
       - name: Verify scriptc
         run: scriptc --version && uname -sm
 
-      - name: Build the native server
-        run: bun run build:native
+      - name: Build the native server, CLI, web assets, and node fallback
+        run: |
+          bun run build
+          bun run build:cli:native
+          bun run build:native
+          bun run build:fallback
+
+      - name: Stage the native release install files
+        run: |
+          stage=native-package
+          mkdir -p "$stage/app-root/public/cli"
+          cp public/native/doopd "$stage/doopd"
+          cp public/cli/doop "$stage/doop"
+          find dist -name '*.map' -delete
+          cp -R dist "$stage/app-root/dist"
+          cp public/cli/doop.mjs "$stage/app-root/public/cli/doop.mjs"
+          cp -R fallback "$stage/fallback"
 
       - name: Run native vs upstream benchmark
         run: |
           node scripts/bench-native-vs-main.mjs \
             --main-repo upstream-main \
             --native-bin public/native/doopd \
+            --native-package-dir native-package \
             --out bench-results \
             --duration-ms 8000 \
             --concurrency 16
