@@ -28,3 +28,6 @@ storybook-static/
 
 # Playwright MCP snapshots, logs and screenshots
 .playwright-mcp/
+
+# generated upstream-node fallback bundle
+fallback/

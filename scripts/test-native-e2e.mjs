@@ -104,6 +104,94 @@ try {
   const whoami = run(['whoami'])
   expect(whoami.server === origin, 'whoami did not resolve the native server')
 
+  const signup = await fetch(`${origin}/api/auth/sign-up/email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Native E2E', email: 'native-e2e@example.com', password: 'password123' }),
+  })
+  expect(signup.status === 200, 'browser email sign-up failed')
+  const cookie = signup.headers.get('set-cookie')?.split(';')[0] ?? ''
+  expect(cookie.includes('better-auth.session_token='), 'sign-up did not set the better-auth session cookie')
+  const me = await fetch(`${origin}/api/me`, { headers: { cookie } })
+  expect(me.status === 200 && (await me.json()).email === 'native-e2e@example.com', '/api/me did not use the session')
+  const webCanvasAnswer = await fetch(`${origin}/api/canvases`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Browser E2E' }),
+  })
+  const webCanvas = await webCanvasAnswer.json()
+  expect(
+    webCanvasAnswer.status === 200 && webCanvas.role === 'edit',
+    'browser canvas creation did not return an editable canvas',
+  )
+  const webFrameAnswer = await fetch(`${origin}/api/canvases/${webCanvas.id}/frames`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Browser frame', html: '<h1>browser</h1>', width: 800, height: 600 }),
+  })
+  const webFrame = await webFrameAnswer.json()
+  expect(webFrameAnswer.status === 200 && webFrame.html === '<h1>browser</h1>', 'browser frame creation failed')
+  const browserJoin = await new Promise((resolvePromise, rejectPromise) => {
+    const socket = new WebSocket(`${origin.replace(/^http/, 'ws')}/ws`)
+    const timer = setTimeout(() => rejectPromise(new Error('browser websocket did not answer init')), 4000)
+    socket.on('open', () =>
+      socket.send(
+        JSON.stringify({
+          type: 'join',
+          canvasId: webCanvas.id,
+          clientId: 'native-e2e',
+          name: 'Native E2E',
+          kind: 'user',
+        }),
+      ),
+    )
+    socket.on('message', (data) => {
+      clearTimeout(timer)
+      socket.close()
+      resolvePromise(JSON.parse(String(data)))
+    })
+    socket.on('error', rejectPromise)
+  })
+  expect(
+    browserJoin.type === 'init' && browserJoin.canvas.frames.length === 1,
+    'browser websocket did not initialize the canvas',
+  )
+
+  const rpc = async (method, params = {}) => {
+    const response = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer dpk_dev_local', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    })
+    const payload = await response.json()
+    if (payload.error) throw new Error(`MCP ${method} failed: ${payload.error.message}`)
+    return payload.result
+  }
+  const listedTools = await rpc('tools/list')
+  const toolNames = listedTools.tools.map((tool) => tool.name).sort()
+  expect(toolNames.length === 69, `MCP tools/list exposed ${toolNames.length} tools, expected the 69-tool upstream inventory`)
+  for (const name of [
+    'create_frame',
+    'append_frame_html',
+    'edit_frame_html',
+    'set_frame_html',
+    'list_frame_versions',
+    'restore_frame_version',
+    'set_canvas_pages',
+    'insert_instance',
+    'update_instances',
+    'generate_image',
+    'view_website',
+  ])
+    expect(toolNames.includes(name), `MCP tools/list is missing ${name}`)
+  const toolsByName = Object.fromEntries(listedTools.tools.map((tool) => [tool.name, tool]))
+  expect(
+    toolsByName.create_frame.inputSchema.required?.includes('html') &&
+      toolsByName.append_frame_html.inputSchema.required?.includes('html_chunk') &&
+      toolsByName.edit_frame_html.inputSchema.required?.includes('old_str'),
+    'MCP frame-writing tools do not expose their upstream input contracts',
+  )
+
   const linked = run(['link', '--create', 'Native E2E'])
   const canvasId = linked.canvas.id
   expect(typeof canvasId === 'string' && canvasId.length > 0, 'link did not create a canvas')

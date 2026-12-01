@@ -12,6 +12,11 @@ export interface NativeSocket {
 interface RoomMember {
   socket: NativeSocket
   canvasId: string
+  clientId?: string
+  name?: string
+  color?: string
+  kind?: string
+  browser?: boolean
 }
 
 const encodeFrame = (payload: Buffer, opcode: number): Buffer => {
@@ -121,39 +126,117 @@ class WebSocketConnection implements NativeSocket {
   }
 }
 
+const PRESENCE_COLORS = ['#2563eb', '#dc2626', '#16a34a', '#9333ea', '#ea580c', '#0891b2']
+
 export class NativeRooms {
   private readonly members = new Map<string, RoomMember[]>()
+
+  /** Produces the browser client's canvas document for a `/ws` join. */
+  initCanvas: (canvasId: string) => { canvas: unknown; loadedPageIds: string[] } | undefined = () => undefined
+
+  private presenceOf(member: RoomMember) {
+    return {
+      clientId: member.clientId ?? 'native',
+      name: member.name ?? 'Designer',
+      color: member.color ?? PRESENCE_COLORS[0],
+      kind: member.kind ?? 'user',
+    }
+  }
+
+  private join(member: RoomMember, canvasId: string): void {
+    member.canvasId = canvasId
+    const list = this.members.get(canvasId) ?? []
+    list.push(member)
+    this.members.set(canvasId, list)
+    if (!member.browser) {
+      member.socket.send({ type: 'hello', canvas: canvasId })
+      return
+    }
+    const init = this.initCanvas(canvasId)
+    if (!init) {
+      member.socket.close()
+      return
+    }
+    const presences = list.filter((entry) => entry !== member && entry.browser).map((entry) => this.presenceOf(entry))
+    member.socket.send({
+      type: 'init',
+      canvas: init.canvas,
+      loadedPageIds: init.loadedPageIds,
+      presences,
+      activity: [],
+      tasks: [],
+      feedback: [],
+      comments: [],
+      decisions: [],
+      proposals: [],
+      selfColor: member.color,
+      serverBuild: 'native',
+    })
+    this.broadcastExcept(canvasId, { type: 'presence:join', presence: this.presenceOf(member) }, member)
+  }
+
+  private relay(member: RoomMember, message: Record<string, unknown>): void {
+    const type = message.type
+    if (type === 'cursor' && typeof message.x === 'number' && typeof message.y === 'number')
+      this.broadcastExcept(member.canvasId, { type, clientId: member.clientId, x: message.x, y: message.y }, member)
+    else if (type === 'viewport')
+      this.broadcastExcept(member.canvasId, { type, clientId: member.clientId, viewport: message.viewport }, member)
+    else if (type === 'editing')
+      this.broadcastExcept(member.canvasId, { type, clientId: member.clientId, frameId: message.frameId }, member)
+    else if (type === 'frame:drag')
+      this.broadcastExcept(member.canvasId, { ...message, clientId: member.clientId }, member)
+  }
 
   upgrade(req: IncomingMessage, socket: Socket): boolean {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const match = /^\/room\/([^/]+)$/.exec(url.pathname)
+    const browser = url.pathname === '/ws'
     const key = req.headers['sec-websocket-key']
-    if (!match || typeof key !== 'string') return false
-    const canvasId = decodeURIComponent(match[1] ?? '')
+    if ((!match && !browser) || typeof key !== 'string') return false
     const accept = createHash('sha1').update(`${key}${GUID}`).digest('base64')
     socket.write(
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     )
     const connection = new WebSocketConnection(socket)
-    const member: RoomMember = { socket: connection, canvasId }
+    const member: RoomMember = {
+      socket: connection,
+      canvasId: browser ? '' : decodeURIComponent(match?.[1] ?? ''),
+      browser,
+    }
     connection.onClose = () => {
-      const list = this.members.get(canvasId) ?? []
+      if (!member.canvasId) return
+      const list = this.members.get(member.canvasId) ?? []
       this.members.set(
-        canvasId,
+        member.canvasId,
         list.filter((entry) => entry !== member),
       )
+      if (member.browser)
+        this.broadcastExcept(member.canvasId, { type: 'presence:leave', clientId: member.clientId }, member)
     }
     connection.onMessage = (message) => {
-      this.broadcast(canvasId, { type: 'client', message })
+      if (!message || typeof message !== 'object' || Array.isArray(message)) return
+      const data = message as Record<string, unknown>
+      if (browser && !member.canvasId) {
+        if (data.type !== 'join' || typeof data.canvasId !== 'string') return
+        member.clientId = typeof data.clientId === 'string' ? data.clientId : `client-${Date.now()}`
+        member.name = typeof data.name === 'string' ? data.name : 'Designer'
+        member.kind = typeof data.kind === 'string' ? data.kind : 'user'
+        member.color = PRESENCE_COLORS[(this.members.get(data.canvasId)?.length ?? 0) % PRESENCE_COLORS.length]
+        this.join(member, data.canvasId)
+        return
+      }
+      if (!browser) this.broadcast(member.canvasId, { type: 'client', message })
+      else if (member.canvasId) this.relay(member, data)
     }
-    const list = this.members.get(canvasId) ?? []
-    list.push(member)
-    this.members.set(canvasId, list)
-    connection.send({ type: 'hello', canvas: canvasId })
+    if (!browser) this.join(member, member.canvasId)
     return true
   }
 
   broadcast(canvasId: string, message: unknown): void {
     for (const member of this.members.get(canvasId) ?? []) member.socket.send(message)
+  }
+
+  broadcastExcept(canvasId: string, message: unknown, except: RoomMember): void {
+    for (const member of this.members.get(canvasId) ?? []) if (member !== except) member.socket.send(message)
   }
 }

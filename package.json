@@ -30,7 +30,8 @@
     "doc-lint": "node scripts/doc-lint.mjs",
     "storybook": "storybook dev -p 6006 --no-open",
     "build-storybook": "storybook build",
-    "prepare": "husky || true"
+    "prepare": "husky || true",
+    "build:fallback": "node scripts/build-node-fallback.mjs"
   },
   "lint-staged": {
     "*.{ts,tsx,js}": [

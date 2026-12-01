@@ -983,6 +983,65 @@ for (const extension of extensions) {
 
 app.use(express.json({ limit: '10mb' }))
 app.use(emptyBodyByDefault)
+
+/* Native hybrid-mode bridge: a scriptc-native front process owns browser sign-in,
+   then lazily proxies long-tail routes here. It proves itself with a loopback-only
+   shared secret and mirrors just the authenticated user/session rows needed for
+   better-auth to accept the already-issued cookie. Disabled unless the secret is set. */
+app.post('/api/native-session-bridge', async (req, res) => {
+  const secret = env.NATIVE_SESSION_BRIDGE_SECRET
+  if (!secret || req.header('x-native-bridge-secret') !== secret) return res.status(404).json({ error: 'not found' })
+  const body = req.body as {
+    token?: unknown
+    expiresAt?: unknown
+    user?: { id?: unknown; name?: unknown; email?: unknown; image?: unknown }
+  }
+  if (
+    typeof body.token !== 'string' ||
+    typeof body.expiresAt !== 'number' ||
+    typeof body.user?.id !== 'string' ||
+    typeof body.user.name !== 'string' ||
+    typeof body.user.email !== 'string'
+  )
+    return res.status(400).json({ error: 'invalid native session' })
+  const at = new Date()
+  const expiry = new Date(body.expiresAt)
+  const email = body.user.email.toLowerCase()
+  const existing = await db
+    .select({ id: authSchema.user.id })
+    .from(authSchema.user)
+    .where(eq(authSchema.user.email, email))
+    .limit(1)
+  const userId = existing[0]?.id ?? body.user.id
+  const userValues = {
+    id: userId,
+    name: body.user.name,
+    email,
+    emailVerified: true,
+    image: typeof body.user.image === 'string' ? body.user.image : null,
+    createdAt: at,
+    updatedAt: at,
+  }
+  await db
+    .insert(authSchema.user)
+    .values(userValues)
+    .onConflictDoUpdate({
+      target: authSchema.user.id,
+      set: { name: userValues.name, email: userValues.email, image: userValues.image, updatedAt: at },
+    })
+  await db
+    .insert(authSchema.session)
+    .values({
+      id: `native-${createHash('sha256').update(body.token).digest('hex')}`,
+      token: body.token,
+      userId,
+      expiresAt: expiry,
+      createdAt: at,
+      updatedAt: at,
+    })
+    .onConflictDoUpdate({ target: authSchema.session.token, set: { userId, expiresAt: expiry, updatedAt: at } })
+  res.json({ ok: true })
+})
 mountEditorPublicRoutes(app)
 mountCliPublicRoutes(app)
 /* agent keys, not browser sessions: ahead of the session gate on /api */
