@@ -3,7 +3,7 @@ import { Hono, type Context, type HonoRequest } from 'hono'
 import { TrieRouter } from 'hono/router/trie-router'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { dirname, extname, join } from 'node:path'
 import { composeFrameHtml } from '../../shared/frameCompose.ts'
 import { tokensCss, tokensMarkdown, tokensTailwind, isTokenType, themesOf } from '../../shared/designTokens.ts'
 import { cliCallbackURL, parseCliConnect, parseCliConnectQuery } from '../../shared/cliConnect.ts'
@@ -2344,8 +2344,16 @@ const staticFile = (path: string, downloadName?: string) => {
   return { bytes, mime: MIME[extname(path)] ?? 'application/octet-stream', downloadName }
 }
 
+const runtimeFile = (parts: string[], downloadName?: string) => {
+  for (const root of [process.cwd(), join(dirname(process.execPath), 'app-root')]) {
+    const file = staticFile(join(root, ...parts), downloadName)
+    if (file) return file
+  }
+  return undefined
+}
+
 app.get('/cli/doop', (c) => {
-  const file = staticFile(join(process.cwd(), 'public', 'cli', 'doop'), 'doop')
+  const file = runtimeFile(['public', 'cli', 'doop'], 'doop')
   if (!file) return c.body('native CLI not built', 404)
   c.header('content-type', 'application/octet-stream')
   c.header('content-disposition', `attachment; filename="${file.downloadName}"`)
@@ -2353,7 +2361,7 @@ app.get('/cli/doop', (c) => {
 })
 
 app.get('/cli/doop.mjs', (c) => {
-  const file = staticFile(join(process.cwd(), 'public', 'cli', 'doop.mjs'), 'doop.mjs')
+  const file = runtimeFile(['public', 'cli', 'doop.mjs'], 'doop.mjs')
   if (!file) return c.body('CLI bundle not built', 404)
   c.header('content-type', 'text/javascript; charset=utf-8')
   return c.body(file.bytes)
@@ -2363,9 +2371,9 @@ app.get('/*', (c) => {
   const url = new URL(c.req.url)
   const requested = url.pathname === '/' ? '/index.html' : url.pathname
   const safe = requested.replace(/^\/+/, '').replaceAll('..', '')
-  const file = staticFile(join(process.cwd(), 'dist', safe))
+  const file = runtimeFile(['dist', safe])
   if (!file) {
-    const fallback = staticFile(join(process.cwd(), 'dist', 'index.html'))
+    const fallback = runtimeFile(['dist', 'index.html'])
     if (!fallback)
       return c.text('doop native server: build the web assets with `bun run build` to serve the browser client', 404)
     c.header('content-type', fallback.mime)

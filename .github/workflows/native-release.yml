@@ -48,6 +48,7 @@ jobs:
           cp public/cli/doop "$stage/doop"
           find dist -name '*.map' -delete
           cp -R dist "$stage/app-root/dist"
+          cp public/cli/doop "$stage/app-root/public/cli/doop"
           cp public/cli/doop.mjs "$stage/app-root/public/cli/doop.mjs"
           cp -R fallback "$stage/fallback"
           tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop app-root fallback
