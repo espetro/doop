@@ -1,7 +1,7 @@
 import { serve } from '@hono/node-server'
 import { Hono, type Context, type HonoRequest } from 'hono'
 import { TrieRouter } from 'hono/router/trie-router'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { composeFrameHtml } from '../../shared/frameCompose.ts'
@@ -16,6 +16,7 @@ import {
   fullFrameRenderScale,
   parseExportScale,
 } from '../../shared/exportScale.ts'
+import { NodeFallback } from './fallback.ts'
 import { renderFrameImage } from './render.ts'
 import { id, now, openNativeDb, touchToken } from './db.ts'
 import type { FrameMeta, NativeCanvas, NativeComment, NativeComponent, NativeFrame, NativeToken } from './types.ts'
@@ -33,6 +34,9 @@ const ORIGIN = (process.env.DOOP_NATIVE_ORIGIN ?? `http://localhost:${PORT}`).re
 const DEV_KEY = process.env.DOOP_NATIVE_DEV_KEY ?? 'dpk_dev_local'
 
 const db = openNativeDb()
+// eslint-disable-next-line no-restricted-syntax -- the native executable cannot import the production environment graph
+const nativeCookieSecret = process.env.BETTER_AUTH_SECRET ?? randomBytes(32).toString('base64url')
+const nodeFallback = new NodeFallback(ORIGIN, nativeCookieSecret)
 db.ensureKey(DEV_KEY, 'loopback development key')
 const rooms = new NativeRooms()
 
@@ -1207,6 +1211,9 @@ const escapeHtml = (value: string): string =>
     (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char,
   )
 
+const signedCookieValue = (token: string) =>
+  encodeURIComponent(`${token}.${createHmac('sha256', nativeCookieSecret).update(token).digest('base64')}`)
+
 const SESSION_COOKIE = 'better-auth.session_token'
 const cookieSecure = ORIGIN.startsWith('https:') ? '; Secure' : ''
 
@@ -1258,13 +1265,17 @@ const sessionDoc = (session: { token: string; userId: string; expiresAt: number;
 const setSessionCookie = (c: Context, token: string, maxAge: number) => {
   c.header(
     'set-cookie',
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${cookieSecure}`,
+    `${SESSION_COOKIE}=${signedCookieValue(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${cookieSecure}`,
   )
 }
 
 const sessionFrom = (header: string | undefined) => {
-  const token = cookiesOf(header)[SESSION_COOKIE]
-  return token ? db.sessionFor(token) : undefined
+  const value = cookiesOf(header)[SESSION_COOKIE]
+  if (!value) return undefined
+  const decoded = decodeURIComponent(value)
+  const dot = decoded.lastIndexOf('.')
+  const token = dot > 0 ? decoded.slice(0, dot) : decoded
+  return db.sessionFor(token)
 }
 
 const sessionPayload = (session: { token: string; userId: string; expiresAt: number; createdAt: number }) => {
@@ -2030,6 +2041,44 @@ jsonStub('/api/github/status', { configured: false })
 jsonStub('/api/agent-allowance', { used: 0, limit: 0, connected: true, byoModel: true, onOwnAccount: true })
 jsonStub('/api/agent-runners', { runners: [] })
 jsonStub('/api/fonts', [])
+
+app.all('/api/*', async (c) => {
+  const base = await nodeFallback.baseUrl()
+  if (!base)
+    return c.json(
+      {
+        error: 'not implemented natively',
+        fallback: 'unavailable',
+        detail: 'install the fallback/server.mjs bundle and system Node 22+ to proxy this long-tail route',
+      },
+      501,
+    )
+  const session = sessionFrom(c.req.header('cookie'))
+  const user = session ? db.userById(session.userId) : undefined
+  if (session && user)
+    await nodeFallback.mirrorSession({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: { id: user.id, name: user.name, email: user.email, ...(user.image ? { image: user.image } : {}) },
+    })
+  const incoming = new URL(c.req.url)
+  const target = `${base}${incoming.pathname}${incoming.search}`
+  const headers = new Headers(c.req.raw.headers)
+  headers.delete('host')
+  headers.delete('content-length')
+  const method = c.req.method.toUpperCase()
+  const body = method === 'GET' || method === 'HEAD' ? undefined : Buffer.from(await c.req.arrayBuffer())
+  const response = await fetch(target, { method, headers, ...(body ? { body } : {}) })
+  const responseHeaders = new Headers(response.headers)
+  responseHeaders.delete('content-encoding')
+  responseHeaders.delete('content-length')
+  responseHeaders.delete('transfer-encoding')
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: responseHeaders,
+  })
+})
 
 app.put('/u/:token', async (c) => {
   const ticket = db.takeTicket(c.req.param('token'))

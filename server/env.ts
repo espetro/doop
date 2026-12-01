@@ -116,6 +116,7 @@ const schema = {
     devDefault: 'doop-dev-secret-not-for-production',
     desc: 'Signs sessions and OAuth tokens; must be set in production',
   }),
+  NATIVE_SESSION_BRIDGE_SECRET: str({ default: undefined }),
   BETTER_AUTH_URL: origin({
     devDefault: 'http://localhost:4300',
     desc: 'The public origin, e.g. https://doop.app; must be set in production',
