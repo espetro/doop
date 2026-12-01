@@ -35,6 +35,7 @@ jobs:
           bun run build
           bun run build:cli:native
           bun run build:native
+          bun run build:fallback
       - name: Package the binaries and web assets
         env:
           TAG: ${{ github.ref_name }}
@@ -48,7 +49,8 @@ jobs:
           find dist -name '*.map' -delete
           cp -R dist "$stage/app-root/dist"
           cp public/cli/doop.mjs "$stage/app-root/public/cli/doop.mjs"
-          tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop app-root
+          cp -R fallback "$stage/fallback"
+          tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop app-root fallback
       - uses: actions/upload-artifact@v4
         with:
           name: doop-native-${{ matrix.asset }}
