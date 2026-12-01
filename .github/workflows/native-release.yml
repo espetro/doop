@@ -30,21 +30,25 @@ jobs:
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
       - name: Verify scriptc
         run: scriptc --version && uname -sm
-      - name: Build the native server and CLI
+      - name: Build the web assets and native server/CLI
         run: |
+          bun run build
           bun run build:cli:native
           bun run build:native
-      - name: Package the binaries
+      - name: Package the binaries and web assets
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           version="${TAG#native-v}"
           stage="release/${version}-${{ matrix.asset }}"
-          mkdir -p release-artifacts "$stage"
+          mkdir -p "$stage/app-root/public/cli"
           cp public/native/doopd "$stage/doopd"
           cp public/cli/doop "$stage/doop"
-          tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop
+          find dist -name '*.map' -delete
+          cp -R dist "$stage/app-root/dist"
+          cp public/cli/doop.mjs "$stage/app-root/public/cli/doop.mjs"
+          tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop app-root
       - uses: actions/upload-artifact@v4
         with:
           name: doop-native-${{ matrix.asset }}
@@ -71,6 +75,6 @@ jobs:
           gh release create "$TAG" artifacts/* \
             -R "$GITHUB_REPOSITORY" \
             --title "Doop native server ${version}" \
-            --notes "Experimental scriptc-native Doop server (\`doopd\`) and native CLI (\`doop\`) for ${version}. Assets are unsigned macOS arm64 and Linux x64 tarballs; SHA256SUMS has the checksums. See docs/scriptc-native.md at the tag for build, run and boundary details." \
+            --notes "Scriptc-native Doop server (\`doopd\`), native CLI (\`doop\`) and the built web client for ${version}. Each tarball contains \`doopd\`, \`doop\` and \`app-root/\` (the \`dist/\` web assets the server needs to show the browser client); extract it so those paths sit side by side, then run \`doopd\`. Unsigned macOS arm64 and Linux x64 tarballs; SHA256SUMS has the checksums. See docs/scriptc-native.md at the tag for build, run and boundary details." \
             --prerelease \
             --latest=false
