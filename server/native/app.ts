@@ -218,7 +218,25 @@ const componentPreviewHtml = (component: NativeComponent): string => {
 
 interface Tool {
   description: string
+  inputSchema?: Record<string, unknown>
   run(args: Record<string, unknown>, agent: Authed): unknown
+}
+
+const schema = (properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> => ({
+  type: 'object',
+  properties,
+  required,
+  additionalProperties: false,
+})
+
+const stringSchema = (description: string) => ({ type: 'string', description })
+const numberSchema = (description: string) => ({ type: 'number', description })
+
+const unsupported = (tool: string, reason: string) => json({ unsupported: true, tool, reason })
+
+const saveWrittenFrame = (frame: NativeFrame, agent: Authed, type: 'frame:created' | 'frame:updated') => {
+  db.saveFrame(frame)
+  rooms.broadcast(frame.canvasId, { type, frame: wireFrame(frame), actor: broadcastActor(agent) })
 }
 
 const tools: Record<string, Tool> = {
@@ -498,6 +516,558 @@ const tools: Record<string, Tool> = {
       })
     },
   },
+  get_frame: {
+    description: 'Read one frame and its HTML',
+    inputSchema: schema({ frame_id: stringSchema('Frame id') }, ['frame_id']),
+    run: (args) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      return json(wireFrame(frame))
+    },
+  },
+  create_frame: {
+    description: 'Create a frame on a canvas',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Canvas id'),
+        pageId: stringSchema('Target page id'),
+        name: stringSchema('Frame title'),
+        html: stringSchema('Complete HTML or fragment'),
+        x: numberSchema('Canvas x position'),
+        y: numberSchema('Canvas y position'),
+        width: numberSchema('Frame width, default 640'),
+        height: numberSchema('Frame height, default 480'),
+      },
+      ['canvas_id', 'name', 'html'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const page = canvas.pages.find((entry) => entry.id === args.pageId) ?? canvas.pages[0]
+      if (!page) return failure('canvas has no page')
+      const at = now()
+      const siblings = db.framesOf(canvas.id)
+      const frame: NativeFrame = {
+        id: id('f'),
+        canvasId: canvas.id,
+        pageId: page.id,
+        name: String(args.name ?? 'Frame'),
+        x:
+          typeof args.x === 'number'
+            ? args.x
+            : siblings.reduce((right, entry) => Math.max(right, entry.x + entry.width), 0) + (siblings.length ? 80 : 0),
+        y: typeof args.y === 'number' ? args.y : 0,
+        width: typeof args.width === 'number' ? args.width : 640,
+        height: typeof args.height === 'number' ? args.height : 480,
+        html: String(args.html ?? ''),
+        approvalStatus: 'draft',
+        hidden: false,
+        version: 1,
+        createdAt: at,
+        updatedAt: at,
+        updatedBy: agent.name,
+      }
+      saveWrittenFrame(frame, agent, 'frame:created')
+      saveCanvas(canvas)
+      return json({ frame: wireFrame(frame), frame_id: frame.id })
+    },
+  },
+  update_frame: {
+    description: 'Rename, move, resize, or change a frame page',
+    inputSchema: schema(
+      {
+        frame_id: stringSchema('Frame id'),
+        pageId: stringSchema('Page id'),
+        name: stringSchema('Frame title'),
+        x: numberSchema('Canvas x position'),
+        y: numberSchema('Canvas y position'),
+        width: numberSchema('Frame width'),
+        height: numberSchema('Frame height'),
+        locked: { type: 'boolean', description: 'Locking is not yet stored natively' },
+        rotation: numberSchema('Rotation is not yet stored natively'),
+      },
+      ['frame_id'],
+    ),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      if (typeof args.name === 'string') frame.name = args.name
+      if (typeof args.pageId === 'string') frame.pageId = args.pageId
+      for (const key of ['x', 'y', 'width', 'height'] as const)
+        if (typeof args[key] === 'number' && Number.isFinite(args[key])) frame[key] = args[key] as number
+      frame.updatedAt = now()
+      frame.updatedBy = agent.name
+      saveWrittenFrame(frame, agent, 'frame:updated')
+      return json({
+        frame: wireFrame(frame),
+        warnings:
+          args.locked !== undefined || args.rotation !== undefined
+            ? ['locked and rotation are not yet stored in the native data plane']
+            : [],
+      })
+    },
+  },
+  delete_frame: {
+    description: 'Delete a frame',
+    inputSchema: schema({ frame_id: stringSchema('Frame id') }, ['frame_id']),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      db.deleteFrame(frame.id)
+      rooms.broadcast(frame.canvasId, { type: 'frame:deleted', frameId: frame.id, actor: broadcastActor(agent) })
+      return json({ ok: true, frame_id: frame.id })
+    },
+  },
+  set_frame_html: {
+    description: 'Replace a frame HTML document',
+    inputSchema: schema({ frame_id: stringSchema('Frame id'), html: stringSchema('Complete replacement HTML') }, [
+      'frame_id',
+      'html',
+    ]),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      frame.html = String(args.html ?? '')
+      frame.version += 1
+      frame.updatedAt = now()
+      frame.updatedBy = agent.name
+      saveWrittenFrame(frame, agent, 'frame:updated')
+      return json({ ok: true, frame: wireFrame(frame) })
+    },
+  },
+  append_frame_html: {
+    description: 'Stream HTML into a frame section by section',
+    inputSchema: schema(
+      {
+        frame_id: stringSchema('Frame id'),
+        html_chunk: stringSchema('The next HTML chunk'),
+        start: { type: 'boolean', description: 'Clear the frame first' },
+        done: { type: 'boolean', description: 'End the live stream' },
+      },
+      ['frame_id', 'html_chunk'],
+    ),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      const chunk = String(args.html_chunk ?? '')
+      frame.html = `${args.start === true ? '' : frame.html}${chunk}`
+      if (args.done === true || args.start === true) frame.version += 1
+      frame.updatedAt = now()
+      frame.updatedBy = agent.name
+      saveWrittenFrame(frame, agent, 'frame:updated')
+      rooms.broadcast(frame.canvasId, {
+        type: 'frame:streaming',
+        frameId: frame.id,
+        active: args.done !== true,
+        actor: broadcastActor(agent),
+      })
+      return json({ ok: true, streaming: args.done !== true, htmlBytes: frame.html.length })
+    },
+  },
+  edit_frame_html: {
+    description: 'Edit a frame HTML document in place',
+    inputSchema: schema(
+      {
+        frame_id: stringSchema('Frame id'),
+        old_str: stringSchema('Exact text to find; it must occur exactly once'),
+        new_str: stringSchema('Replacement text'),
+      },
+      ['frame_id', 'old_str', 'new_str'],
+    ),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      const oldText = String(args.old_str ?? '')
+      const first = frame.html.indexOf(oldText)
+      if (!oldText || first < 0 || frame.html.indexOf(oldText, first + oldText.length) >= 0)
+        return failure('old_str must occur exactly once in the frame HTML')
+      frame.html = `${frame.html.slice(0, first)}${String(args.new_str ?? '')}${frame.html.slice(first + oldText.length)}`
+      frame.version += 1
+      frame.updatedAt = now()
+      frame.updatedBy = agent.name
+      saveWrittenFrame(frame, agent, 'frame:updated')
+      return json({ ok: true, frame: wireFrame(frame) })
+    },
+  },
+  list_frame_versions: {
+    description: 'List stored versions of a frame',
+    inputSchema: schema({ frame_id: stringSchema('Frame id') }, ['frame_id']),
+    run: (args) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      return json({ versions: db.frameVersions(frame.id) })
+    },
+  },
+  restore_frame_version: {
+    description: 'Restore a stored frame HTML version',
+    inputSchema: schema({ frame_id: stringSchema('Frame id'), version: numberSchema('Version number') }, [
+      'frame_id',
+      'version',
+    ]),
+    run: (args, agent) => {
+      if (typeof args.frame_id !== 'string' || typeof args.version !== 'number')
+        return failure('frame_id and version are required')
+      const frame = db.restoreFrameVersion(args.frame_id, args.version)
+      if (!frame) return failure('no such frame version')
+      frame.updatedBy = agent.name
+      db.saveFrame(frame)
+      rooms.broadcast(frame.canvasId, { type: 'frame:updated', frame: wireFrame(frame), actor: broadcastActor(agent) })
+      return json({ ok: true, frame: wireFrame(frame) })
+    },
+  },
+  set_frame_approval: {
+    description: 'Set frame approval state',
+    inputSchema: schema(
+      { frame_id: stringSchema('Frame id'), status: { type: 'string', enum: ['ready_for_dev', 'draft'] } },
+      ['frame_id', 'status'],
+    ),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      frame.approvalStatus = args.status === 'ready_for_dev' ? 'ready_for_dev' : 'draft'
+      frame.updatedAt = now()
+      frame.updatedBy = agent.name
+      db.saveFrame(frame)
+      rooms.broadcast(frame.canvasId, { type: 'frame:updated', frame: wireFrame(frame), actor: broadcastActor(agent) })
+      return json({ ok: true, approval: wireApproval(frame.approvalStatus) })
+    },
+  },
+  update_canvas: {
+    description: 'Rename a canvas',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id'), name: stringSchema('New canvas name') }, [
+      'canvas_id',
+      'name',
+    ]),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      if (typeof args.name !== 'string' || !args.name.trim()) return failure('name is required')
+      canvas.name = args.name.trim()
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'canvas:renamed', name: canvas.name, actor: broadcastActor(agent) })
+      return json({ ok: true, canvas: wireCanvas(canvas) })
+    },
+  },
+  create_canvas_page: {
+    description: 'Create a canvas page',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id'), name: stringSchema('Page name') }, [
+      'canvas_id',
+      'name',
+    ]),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const page = {
+        id: id('p'),
+        name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : `Page ${canvas.pages.length + 1}`,
+      }
+      canvas.pages.push(page)
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'canvas:pages', pages: canvas.pages, actor: broadcastActor(agent) })
+      return json({ page, pages: canvas.pages })
+    },
+  },
+  set_canvas_pages: {
+    description: 'Replace the ordered canvas page list',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Canvas id'),
+        pages: { type: 'array', items: { type: 'object' }, description: 'Ordered page objects' },
+        expectedPages: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Optional optimistic concurrency check',
+        },
+      },
+      ['canvas_id', 'pages'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      if (!Array.isArray(args.pages) || !args.pages.length) return failure('pages must be a non-empty array')
+      if (
+        Array.isArray(args.expectedPages) &&
+        JSON.stringify(args.expectedPages.map((page) => (page as { id?: unknown }).id)) !==
+          JSON.stringify(canvas.pages.map((page) => page.id))
+      )
+        return failure('the pages changed on the canvas; read them again before writing')
+      const pages = []
+      for (const [index, value] of args.pages.entries()) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return failure('every page must be an object')
+        const input = value as Record<string, unknown>
+        pages.push({
+          id: typeof input.id === 'string' && input.id ? input.id : id('p'),
+          name: typeof input.name === 'string' && input.name.trim() ? input.name.trim() : `Page ${index + 1}`,
+          ...(typeof input.startFrameId === 'string' ? { startFrameId: input.startFrameId } : {}),
+          ...(typeof input.background === 'string' ? { background: input.background } : {}),
+        })
+      }
+      canvas.pages = pages
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'canvas:pages', pages: canvas.pages, actor: broadcastActor(agent) })
+      return json({ pages: canvas.pages })
+    },
+  },
+  resolve_comment: {
+    description: 'Resolve a comment thread',
+    inputSchema: schema({ comment_id: stringSchema('Comment id') }, ['comment_id']),
+    run: (args) => {
+      const comment = typeof args.comment_id === 'string' ? db.resolveComment(args.comment_id) : undefined
+      return comment ? json({ ok: true, comment }) : failure(`no comment ${String(args.comment_id)}`)
+    },
+  },
+  list_guidelines: {
+    description: 'List design guideline documents',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id') }, ['canvas_id']),
+    run: (args) => {
+      const canvas = requireCanvas(args.canvas_id)
+      return canvas ? json({ guidelines: canvas.guidelines }) : noCanvas(args.canvas_id)
+    },
+  },
+  get_guidelines: {
+    description: 'Read design guideline documents',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id'), name: stringSchema('Optional document slug') }, [
+      'canvas_id',
+    ]),
+    run: (args) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const name = typeof args.name === 'string' ? args.name : undefined
+      const guidelines = name
+        ? canvas.guidelines.filter((entry) => (entry as { name?: unknown }).name === name)
+        : canvas.guidelines
+      return json({ guidelines })
+    },
+  },
+  set_guidelines: {
+    description: 'Create, replace, or delete a design guideline document',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Canvas id'),
+        name: stringSchema('Document slug'),
+        markdown: stringSchema('Replacement markdown; empty deletes'),
+        title: stringSchema('Display title'),
+      },
+      ['canvas_id', 'name', 'markdown'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const name = typeof args.name === 'string' ? args.name : ''
+      const markdown = typeof args.markdown === 'string' ? args.markdown : ''
+      if (!name) return failure('name is required')
+      const existing = canvas.guidelines.findIndex((entry) => (entry as { name?: unknown }).name === name)
+      if (!markdown) {
+        if (existing >= 0) canvas.guidelines.splice(existing, 1)
+      } else {
+        const prior = existing >= 0 ? (canvas.guidelines[existing] as Record<string, unknown>) : {}
+        const doc = {
+          ...prior,
+          name,
+          title: typeof args.title === 'string' && args.title ? args.title : (prior.title ?? name),
+          markdown,
+          updatedAt: now(),
+          updatedBy: agent.name,
+        }
+        if (existing >= 0) canvas.guidelines[existing] = doc
+        else canvas.guidelines.push(doc)
+      }
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'guidelines', guidelines: canvas.guidelines, actor: broadcastActor(agent) })
+      return json({ ok: true, guidelines: canvas.guidelines })
+    },
+  },
+  save_decision: {
+    description: 'Save a design decision',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id'), decision: stringSchema('Decision and rationale') }, [
+      'canvas_id',
+      'decision',
+    ]),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const decision = typeof args.decision === 'string' ? args.decision.trim() : ''
+      if (!decision) return failure('decision is required')
+      canvas.guidelines.push({ kind: 'decision', id: id('decision'), decision, at: now(), by: agent.name })
+      saveCanvas(canvas)
+      return json({ ok: true })
+    },
+  },
+  set_token_themes: {
+    description: 'Set token theme order and rename themes',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Canvas id'),
+        themes: { type: 'array', items: { type: 'string' }, description: 'Theme names in display order' },
+        renames: { type: 'array', items: { type: 'object' }, description: 'Theme renames' },
+      },
+      ['canvas_id', 'themes'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      if (!Array.isArray(args.themes)) return failure('themes must be an array')
+      const renames = new Map<string, string>()
+      if (Array.isArray(args.renames))
+        for (const value of args.renames) {
+          if (!value || typeof value !== 'object') continue
+          const input = value as Record<string, unknown>
+          if (typeof input.from === 'string' && typeof input.to === 'string') renames.set(input.from, input.to)
+        }
+      for (const token of canvas.tokens) {
+        if (!token.themes) continue
+        const renamed: Record<string, string> = {}
+        for (const [theme, value] of Object.entries(token.themes)) renamed[renames.get(theme) ?? theme] = value
+        token.themes = renamed
+        token.updatedAt = now()
+        token.updatedBy = agent.name
+      }
+      canvas.tokenThemes = args.themes.filter((theme): theme is string => typeof theme === 'string')
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, {
+        type: 'tokens',
+        tokens: canvas.tokens,
+        tokenThemes: canvas.tokenThemes,
+        actor: broadcastActor(agent),
+      })
+      return json({ ok: true, themes: canvas.tokenThemes })
+    },
+  },
+  set_page_background: {
+    description: 'Set a canvas page background',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Canvas id'),
+        pageId: stringSchema('Page id'),
+        background: stringSchema('CSS color/background or empty to clear'),
+      },
+      ['canvas_id', 'pageId'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const page = canvas.pages.find((entry) => entry.id === args.pageId)
+      if (!page) return failure('no such page')
+      if (typeof args.background === 'string' && args.background) page.background = args.background
+      else delete page.background
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'canvas:pages', pages: canvas.pages, actor: broadcastActor(agent) })
+      return json({ ok: true, pages: canvas.pages })
+    },
+  },
+  get_prototype: {
+    description: 'Read prototype start frames',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id') }, ['canvas_id']),
+    run: (args) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      return json({
+        pages: canvas.pages.map((page) => ({ id: page.id, name: page.name, startFrameId: page.startFrameId ?? null })),
+      })
+    },
+  },
+  set_prototype_start: {
+    description: 'Set or clear a page prototype start frame',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Canvas id'),
+        pageId: stringSchema('Page id'),
+        frame_id: { type: ['string', 'null'], description: 'Start frame id or null' },
+      },
+      ['canvas_id', 'frame_id'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (typeof args.frame_id === 'string' && !frame) return noFrame(args.frame_id)
+      const page = canvas.pages.find(
+        (entry) => entry.id === (typeof args.pageId === 'string' ? args.pageId : frame?.pageId),
+      )
+      if (!page) return failure('no such page')
+      if (typeof args.frame_id === 'string') page.startFrameId = args.frame_id
+      else delete page.startFrameId
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'canvas:pages', pages: canvas.pages, actor: broadcastActor(agent) })
+      return json({ ok: true, pages: canvas.pages })
+    },
+  },
+  create_components: {
+    description: 'Create several components',
+    inputSchema: schema(
+      { canvas_id: stringSchema('Canvas id'), components: { type: 'array', items: { type: 'object' } } },
+      ['canvas_id', 'components'],
+    ),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      if (!Array.isArray(args.components)) return failure('components must be an array')
+      const created = []
+      for (const value of args.components) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+        const input = value as Record<string, unknown>
+        const at = now()
+        const component: NativeComponent = {
+          id: id('cmp'),
+          canvasId: canvas.id,
+          name: String(input.name ?? 'Component'),
+          description: String(input.description ?? ''),
+          rev: 1,
+          props: Array.isArray(input.props) ? input.props : [],
+          template: String(input.html ?? input.template ?? '<div></div>'),
+          css: String(input.css ?? ''),
+          head: [],
+          createdAt: at,
+          updatedAt: at,
+        }
+        canvas.components.push(component)
+        created.push({ id: component.id, name: component.name })
+      }
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'component', actor: broadcastActor(agent) })
+      return json({ components: created })
+    },
+  },
+  delete_component: {
+    description: 'Delete a component',
+    inputSchema: schema({ canvas_id: stringSchema('Canvas id'), component: stringSchema('Component id or name') }, [
+      'canvas_id',
+      'component',
+    ]),
+    run: (args, agent) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const ref = String(args.component ?? '')
+      const index = canvas.components.findIndex(
+        (entry) => entry.id === ref || entry.name.toLowerCase() === ref.toLowerCase(),
+      )
+      if (index < 0) return failure(`no component ${ref}`)
+      const [component] = canvas.components.splice(index, 1)
+      saveCanvas(canvas)
+      rooms.broadcast(canvas.id, { type: 'component', deleted: component?.id, actor: broadcastActor(agent) })
+      return json({ ok: true, id: component?.id })
+    },
+  },
+  list_backgrounds: {
+    description: 'List stock background images',
+    run: () =>
+      unsupported(
+        'list_backgrounds',
+        'the curated upstream background library is not packaged with the native server yet',
+      ),
+  },
+  upload_font: {
+    description: 'Upload a custom font',
+    run: () => unsupported('upload_font', 'native custom-font storage and injection are not implemented yet'),
+  },
+  share_feedback: {
+    description: 'Share product feedback',
+    run: () => unsupported('share_feedback', 'the product-feedback backend is outside the local native data plane'),
+  },
+  report_issue: {
+    description: 'Report a Doop product issue',
+    run: () => unsupported('report_issue', 'the product-feedback backend is outside the local native data plane'),
+  },
   export_frame: {
     description: 'Export frame as image or PDF',
     run: async (args) => {
@@ -608,7 +1178,7 @@ const rpcResult = async (method: string, params: Record<string, unknown>, agent:
         name,
         title: name.replaceAll('_', ' '),
         description: tool.description,
-        inputSchema: { type: 'object', additionalProperties: true },
+        inputSchema: tool.inputSchema ?? { type: 'object', additionalProperties: true },
       })),
     }
   if (method !== 'tools/call') throw new Error(`unknown method ${method}`)

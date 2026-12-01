@@ -31,6 +31,9 @@ interface CanvasRow {
   name: string
   pages: string
   tokens: string
+  token_themes: string
+  guidelines: string
+  references: string
   components: string
   statuses: string
   created_at: number
@@ -141,6 +144,23 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );`)
+    this.ensureColumn('canvases', 'token_themes', "TEXT NOT NULL DEFAULT '[]'")
+    this.ensureColumn('canvases', 'guidelines', "TEXT NOT NULL DEFAULT '[]'")
+    this.ensureColumn('canvases', '`references`', "TEXT NOT NULL DEFAULT '[]'")
+    this.db.exec(`CREATE TABLE IF NOT EXISTS frame_versions (
+      frame_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      html TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      updated_by TEXT NOT NULL,
+      PRIMARY KEY (frame_id, version)
+    )`)
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+    if (!rows.some((row) => row.name === column.replaceAll('`', '')))
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
   }
 
   private canvasOf(row: CanvasRow): NativeCanvas {
@@ -149,6 +169,9 @@ CREATE TABLE IF NOT EXISTS sessions (
       name: row.name,
       pages: parse(row.pages, []),
       tokens: parse(row.tokens, []),
+      tokenThemes: parse(row.token_themes, []),
+      guidelines: parse(row.guidelines, []),
+      references: parse(row.references, []),
       components: parse(row.components, []),
       statuses: parse(row.statuses, {}),
       createdAt: row.created_at,
@@ -183,6 +206,9 @@ CREATE TABLE IF NOT EXISTS sessions (
       name,
       pages: [{ id: id('p'), name: 'Page 1' }],
       tokens: [],
+      tokenThemes: [],
+      guidelines: [],
+      references: [],
       components: [],
       statuses: {},
       createdAt: at,
@@ -195,13 +221,16 @@ CREATE TABLE IF NOT EXISTS sessions (
   saveCanvas(canvas: NativeCanvas): void {
     this.db
       .prepare(
-        'INSERT OR REPLACE INTO canvases (id,name,pages,tokens,components,statuses,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+        'INSERT OR REPLACE INTO canvases (id,name,pages,tokens,token_themes,guidelines,`references`,components,statuses,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
       )
       .run(
         canvas.id,
         canvas.name,
         JSON.stringify(canvas.pages),
         JSON.stringify(canvas.tokens),
+        JSON.stringify(canvas.tokenThemes),
+        JSON.stringify(canvas.guidelines),
+        JSON.stringify(canvas.references),
         JSON.stringify(canvas.components),
         JSON.stringify(canvas.statuses),
         canvas.createdAt,
@@ -264,6 +293,38 @@ CREATE TABLE IF NOT EXISTS sessions (
         frame.updatedAt,
         frame.updatedBy,
       )
+    this.saveFrameVersion(frame)
+  }
+
+  private saveFrameVersion(frame: NativeFrame): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO frame_versions (frame_id,version,html,updated_at,updated_by) VALUES (?,?,?,?,?)')
+      .run(frame.id, frame.version, frame.html, frame.updatedAt, frame.updatedBy)
+  }
+
+  frameVersions(frameId: string): { version: number; updatedAt: number; updatedBy: string; htmlBytes: number }[] {
+    const rows = this.db
+      .prepare('SELECT version,html,updated_at,updated_by FROM frame_versions WHERE frame_id = ? ORDER BY version DESC')
+      .all(frameId) as { version: number; html: string; updated_at: number; updated_by: string }[]
+    return rows.map((row) => ({
+      version: row.version,
+      updatedAt: row.updated_at,
+      updatedBy: row.updated_by,
+      htmlBytes: Buffer.byteLength(row.html),
+    }))
+  }
+
+  restoreFrameVersion(frameId: string, version: number): NativeFrame | undefined {
+    const frame = this.getFrame(frameId)
+    const row = this.db
+      .prepare('SELECT html FROM frame_versions WHERE frame_id = ? AND version = ?')
+      .get(frameId, version) as { html: string } | undefined
+    if (!frame || !row) return undefined
+    frame.html = row.html
+    frame.version += 1
+    frame.updatedAt = now()
+    this.saveFrame(frame)
+    return frame
   }
 
   getFrame(frameId: string): NativeFrame | undefined {

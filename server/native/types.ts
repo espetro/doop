@@ -38,6 +38,9 @@ export interface NativeCanvas {
   name: string
   pages: NativePage[]
   tokens: NativeToken[]
+  tokenThemes: string[]
+  guidelines: unknown[]
+  references: unknown[]
   components: NativeComponent[]
   statuses: Record<string, string>
   createdAt: number
