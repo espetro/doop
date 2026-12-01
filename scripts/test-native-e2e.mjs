@@ -75,6 +75,11 @@ const expect = (condition, message) => {
 
 try {
   await waitForServer()
+  const health = await (await fetch(`${origin}/healthz`)).json()
+  expect(health.ok === true && health.native === true, 'healthz did not keep the native probe contract')
+
+  const detected = run(['whoami'], { DOOP_SERVER: '', DOOP_LOCAL_SERVERS: origin })
+  expect(detected.server === origin, 'CLI did not auto-detect the local native server')
 
   const state = randomBytes(16).toString('hex')
   const verifier = randomBytes(32).toString('base64url')

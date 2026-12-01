@@ -64,7 +64,7 @@ export async function login(context: Context): Promise<Outcome> {
 }
 
 export async function logout(context: Context): Promise<Outcome> {
-  const server = resolveServer(context.env, context.flags, context.project)
+  const server = resolveServer(context.env, context.flags, context.project, context.localServer)
   const saved = savedKey(context.env, server)
   if (!saved) return { text: `no key was saved for ${server}`, data: { server, removed: false, revoked: false } }
   /* a key the browser sign-in made for this machine is deleted, not left behind in Settings.

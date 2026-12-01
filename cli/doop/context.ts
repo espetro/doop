@@ -115,6 +115,7 @@ export interface Context {
   env: Env
   cwd: string
   project: Project | null
+  localServer?: string
   readonly connection: Connection
   /** the canvas commands act on: `--canvas`, else the linked one */
   canvasId(): string
@@ -128,7 +129,7 @@ export interface Context {
   feedback: string[]
 }
 
-export function createContext(flags: Flags, args: string[], env: Env, cwd: string): Context {
+export function createContext(flags: Flags, args: string[], env: Env, cwd: string, localServer?: string): Context {
   const project = findProject(cwd)
   let connection: Connection | undefined
   let canvas: Promise<CanvasInfo> | undefined
@@ -138,12 +139,15 @@ export function createContext(flags: Flags, args: string[], env: Env, cwd: strin
     env,
     cwd,
     project,
+    ...(localServer ? { localServer } : {}),
     warnings: [],
     notes: [],
     feedback: [],
     get connection() {
       if (!connection) {
-        connection = resolveConnection(env, flags, resolveServer(env, flags, project))
+        const server = resolveServer(env, flags, project, localServer)
+        connection = resolveConnection(env, flags, server, localServer)
+        if (localServer === server) context.notes.push(`using local doopd at ${server}`)
         if (connection.notice) context.notes.push(connection.notice)
       }
       return connection

@@ -43,6 +43,39 @@ Real CLI sign-in also works without a database-backed account: `doop login --ser
 uses the same PKCE exchange as the production server, and the approval page mints an agent key for the local
 native store. `doop logout` revokes it.
 
+When neither `--server`, `DOOP_SERVER`, nor a linked `.doop/config.json` names a server, the CLI probes
+`https://design.localhost`, `http://127.0.0.1:4400` and `http://localhost:4400` in parallel for the native
+`/healthz` contract. The first healthy native server is used for that command with a `using local doopd at …`
+note; explicit server choices always win, linked projects keep their configured server, and `DOOP_NO_LOCAL=1`
+disables probing. `DOOP_LOCAL_SERVERS` may name a comma-separated probe list for tests and nonstandard local
+ports.
+
+## Connecting agents
+
+MCP clients stay explicitly configured rather than rewritten by Doop. For Claude Code against the portless
+local alias:
+
+```bash
+claude mcp add --transport http doop https://design.localhost/mcp \
+  --header 'Authorization: Bearer dpk_dev_local'
+```
+
+For Bifrost, create or update the MCP client with:
+
+```json
+{
+  "name": "doop",
+  "transport": "http",
+  "url": "https://design.localhost/mcp",
+  "headers": { "Authorization": "Bearer dpk_dev_local" },
+  "allow_on_all_virtual_keys": true,
+  "allow_by_default": true
+}
+```
+
+Use a key minted by `doop login --server https://design.localhost` instead of the loopback development key for
+anything beyond local development.
+
 ## What is implemented
 
 - `/mcp`: stateless JSON-RPC tools used by the CLI, including the guide, canvases, tokens, components,

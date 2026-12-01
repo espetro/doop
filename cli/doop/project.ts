@@ -18,6 +18,37 @@ import { CliError, EXIT, usage } from './errors.ts'
 
 export const DEFAULT_SERVER = 'https://doop.design'
 export const PROJECT_DIR = '.doop'
+
+const LOCAL_SERVERS = ['https://design.localhost', 'http://127.0.0.1:4400', 'http://localhost:4400']
+let localServerProbe: Promise<string | undefined> | undefined
+
+/** The first local native server that proves itself through the health contract. Candidates are
+ *  probed together so a machine with no local server pays one 300 ms timeout, not one per URL. */
+export function detectLocalServer(env: Env): Promise<string | undefined> {
+  if (env.DOOP_NO_LOCAL === '1') return Promise.resolve(undefined)
+  const configured = env.DOOP_LOCAL_SERVERS?.split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+  const candidates = configured?.length ? configured : LOCAL_SERVERS
+  const probe = async (server: string): Promise<string | undefined> => {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 300)
+    try {
+      const response = await fetch(`${server}/healthz`, { signal: controller.signal })
+      if (!response.ok) return undefined
+      const body: unknown = await response.json()
+      return typeof body === 'object' && body !== null && (body as { native?: unknown }).native === true
+        ? normalizeServer(server)
+        : undefined
+    } catch {
+      return undefined
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+  localServerProbe ??= Promise.all(candidates.map(probe)).then((answers) => answers.find(Boolean))
+  return localServerProbe
+}
 /** what is per checkout or generated: the state, screenshots and expanded frames */
 const GITIGNORE = 'state.json\ncomments-seen.json\nshots/\nexpanded/\n'
 
@@ -183,12 +214,19 @@ export function pointedServer(env: Env, options: ConnectionOptions): string {
 
 /** The server a command talks to. A linked directory names its own (doop.design when its
  *  config says nothing), so signing in to another server later does not move it. Outside one,
+ *  a healthy local native server detected by the CLI comes before the cloud default; without one,
  *  a key in the environment goes where it was pointed, and only without one is it the server
  *  last signed in to. */
-export function resolveServer(env: Env, options: ConnectionOptions, project: Project | null): string {
+export function resolveServer(
+  env: Env,
+  options: ConnectionOptions,
+  project: Project | null,
+  localServer?: string,
+): string {
   const named = options.server ?? (env.DOOP_SERVER || undefined)
   if (named) return normalizeServer(named)
   if (project) return normalizeServer(project.config.server ?? DEFAULT_SERVER)
+  if (localServer) return normalizeServer(localServer)
   return looseKey(env, options) ? DEFAULT_SERVER : normalizeServer(readCredentials(env).current ?? DEFAULT_SERVER)
 }
 
@@ -200,9 +238,14 @@ export function resolveServer(env: Env, options: ConnectionOptions, project: Pro
  * repository, a canvas URL handed to `doop link`): that would hand an account's key to
  * whoever wrote the file. Where a saved key is used in its place, the connection says so.
  */
-export function resolveConnection(env: Env, options: ConnectionOptions, server: string): Connection {
+export function resolveConnection(
+  env: Env,
+  options: ConnectionOptions,
+  server: string,
+  localServer?: string,
+): Connection {
   const loose = looseKey(env, options)
-  const pointedAt = pointedServer(env, options)
+  const pointedAt = localServer === server ? server : pointedServer(env, options)
   const saved = readCredentials(env).servers[server]?.key
   const key = (pointedAt === server ? loose : undefined) ?? saved
   if (!key && loose)
