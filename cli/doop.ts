@@ -28,6 +28,7 @@ import { canvases, link, login, logout, status, whoami } from './doop/session.ts
 import { pull, push } from './doop/sync.ts'
 import { tokens } from './doop/tokens.ts'
 import { wait } from './doop/wait.ts'
+import { detectLocalServer, findProject } from './doop/project.ts'
 
 /* set by the build; absent when the source is run directly */
 declare const DOOP_CLI_VERSION: string | undefined
@@ -207,7 +208,12 @@ async function main(): Promise<number> {
       console.log(`${command.summary}\n\n${command.usage.join('\n')}`)
       return 0
     }
-    context = createContext(flags, args, process.env, process.cwd())
+    const explicitServer = flags.server ?? (process.env.DOOP_SERVER || undefined)
+    const localServer =
+      name === 'login' || explicitServer || findProject(process.cwd())
+        ? undefined
+        : await detectLocalServer(process.env)
+    context = createContext(flags, args, process.env, process.cwd(), localServer)
     const outcome = await command.run(context)
     print(outcome, context)
     return outcome.exitCode ?? 0
