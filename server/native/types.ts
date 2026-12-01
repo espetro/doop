@@ -1,6 +1,8 @@
 export interface NativePage {
   id: string
   name: string
+  startFrameId?: string
+  background?: string
 }
 
 import type { TokenType } from '../../shared/designTokens.ts'
@@ -104,4 +106,21 @@ export interface UploadTicket {
   canvasId: string
   expiresAt: number
   used: boolean
+}
+
+export interface NativeUser {
+  id: string
+  name: string
+  email: string
+  passwordHash: string
+  image?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface NativeSession {
+  token: string
+  userId: string
+  expiresAt: number
+  createdAt: number
 }

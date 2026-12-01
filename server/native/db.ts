@@ -8,7 +8,9 @@ import type {
   NativeCanvas,
   NativeComment,
   NativeFrame,
+  NativeSession,
   NativeToken,
+  NativeUser,
   UploadTicket,
 } from './types.ts'
 
@@ -123,6 +125,21 @@ CREATE TABLE IF NOT EXISTS cli_codes (
   name TEXT NOT NULL,
   challenge TEXT NOT NULL,
   expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  image TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
 );`)
   }
 
@@ -197,6 +214,18 @@ CREATE TABLE IF NOT EXISTS cli_codes (
     return row ? this.canvasOf(row) : undefined
   }
 
+  listCanvasDocs(): NativeCanvas[] {
+    const rows = this.db.prepare('SELECT * FROM canvases ORDER BY updated_at DESC').all() as unknown as CanvasRow[]
+    return rows.map((row) => this.canvasOf(row))
+  }
+
+  deleteCanvas(canvasId: string): void {
+    this.db.prepare('DELETE FROM frames WHERE canvas_id = ?').run(canvasId)
+    this.db.prepare('DELETE FROM comments WHERE canvas_id = ?').run(canvasId)
+    this.db.prepare('DELETE FROM assets WHERE canvas_id = ?').run(canvasId)
+    this.db.prepare('DELETE FROM canvases WHERE id = ?').run(canvasId)
+  }
+
   listCanvases(): { id: string; name: string; frame_count: number }[] {
     const rows = this.db.prepare('SELECT id, name FROM canvases ORDER BY updated_at DESC').all() as {
       id: string
@@ -247,6 +276,10 @@ CREATE TABLE IF NOT EXISTS cli_codes (
       .prepare('SELECT * FROM frames WHERE canvas_id = ? ORDER BY created_at')
       .all(canvasId) as unknown as FrameRow[]
     return rows.map((row) => this.frameOf(row))
+  }
+
+  deleteFrame(frameId: string): void {
+    this.db.prepare('DELETE FROM frames WHERE id = ?').run(frameId)
   }
 
   createKey(name: string): AgentKey {
@@ -338,6 +371,19 @@ CREATE TABLE IF NOT EXISTS cli_codes (
       }))
   }
 
+  resolveComment(commentId: string): NativeComment | undefined {
+    this.db.prepare('UPDATE comments SET resolved_at = ? WHERE id = ?').run(now(), commentId)
+    const row = this.db.prepare('SELECT canvas_id FROM comments WHERE id = ?').get(commentId) as
+      { canvas_id: string } | undefined
+    return row
+      ? this.listComments(row.canvas_id, undefined, true).find((comment) => comment.id === commentId)
+      : undefined
+  }
+
+  deleteComment(commentId: string): void {
+    this.db.prepare('DELETE FROM comments WHERE id = ?').run(commentId)
+  }
+
   addComment(canvasId: string, text: string, author: string, parentId?: string): NativeComment {
     const parent = parentId ? this.listComments(canvasId).find((comment) => comment.id === parentId) : undefined
     const comment: NativeComment = {
@@ -365,6 +411,115 @@ CREATE TABLE IF NOT EXISTS cli_codes (
         comment.at,
       )
     return comment
+  }
+
+  private userOf(row: {
+    id: string
+    name: string
+    email: string
+    password_hash: string
+    image: string | null
+    created_at: number
+    updated_at: number
+  }): NativeUser {
+    return {
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      passwordHash: row.password_hash,
+      ...(row.image ? { image: row.image } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  }
+
+  createUser(name: string, email: string, passwordHash: string): NativeUser {
+    const at = now()
+    const user: NativeUser = {
+      id: id('u'),
+      name,
+      email: email.toLowerCase(),
+      passwordHash,
+      createdAt: at,
+      updatedAt: at,
+    }
+    this.db
+      .prepare('INSERT INTO users (id,name,email,password_hash,image,created_at,updated_at) VALUES (?,?,?,?,NULL,?,?)')
+      .run(user.id, user.name, user.email, user.passwordHash, user.createdAt, user.updatedAt)
+    return user
+  }
+
+  saveUser(user: NativeUser): void {
+    user.updatedAt = now()
+    this.db
+      .prepare('UPDATE users SET name = ?, password_hash = ?, image = ?, updated_at = ? WHERE id = ?')
+      .run(user.name, user.passwordHash, user.image ?? null, user.updatedAt, user.id)
+  }
+
+  userByEmail(email: string): NativeUser | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE email = ?').get(email.toLowerCase()) as
+      | {
+          id: string
+          name: string
+          email: string
+          password_hash: string
+          image: string | null
+          created_at: number
+          updated_at: number
+        }
+      | undefined
+    return row ? this.userOf(row) : undefined
+  }
+
+  userById(userId: string): NativeUser | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+      | {
+          id: string
+          name: string
+          email: string
+          password_hash: string
+          image: string | null
+          created_at: number
+          updated_at: number
+        }
+      | undefined
+    return row ? this.userOf(row) : undefined
+  }
+
+  ensureLocalUser(): NativeUser {
+    return this.userByEmail('local@doop.native') ?? this.createUser('Local designer', 'local@doop.native', '')
+  }
+
+  createSession(userId: string): NativeSession {
+    const session: NativeSession = {
+      token: randomBytes(24).toString('base64url'),
+      userId,
+      expiresAt: now() + 30 * 24 * 60 * 60_000,
+      createdAt: now(),
+    }
+    this.db
+      .prepare('INSERT INTO sessions (token,user_id,expires_at,created_at) VALUES (?,?,?,?)')
+      .run(session.token, session.userId, session.expiresAt, session.createdAt)
+    return session
+  }
+
+  sessionFor(token: string): NativeSession | undefined {
+    const row = this.db.prepare('SELECT * FROM sessions WHERE token = ?').get(token) as
+      { token: string; user_id: string; expires_at: number; created_at: number } | undefined
+    if (!row) return undefined
+    if (row.expires_at < now()) {
+      this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token)
+      return undefined
+    }
+    return { token: row.token, userId: row.user_id, expiresAt: row.expires_at, createdAt: row.created_at }
+  }
+
+  deleteSession(token: string): void {
+    this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token)
+  }
+
+  deleteOtherSessions(userId: string, keepToken: string): void {
+    this.db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(userId, keepToken)
   }
 
   createCliCode(name: string, challenge: string): string {

@@ -99,6 +99,59 @@ try {
   const whoami = run(['whoami'])
   expect(whoami.server === origin, 'whoami did not resolve the native server')
 
+  const signup = await fetch(`${origin}/api/auth/sign-up/email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Native E2E', email: 'native-e2e@example.com', password: 'password123' }),
+  })
+  expect(signup.status === 200, 'browser email sign-up failed')
+  const cookie = signup.headers.get('set-cookie')?.split(';')[0] ?? ''
+  expect(cookie.includes('better-auth.session_token='), 'sign-up did not set the better-auth session cookie')
+  const me = await fetch(`${origin}/api/me`, { headers: { cookie } })
+  expect(me.status === 200 && (await me.json()).email === 'native-e2e@example.com', '/api/me did not use the session')
+  const webCanvasAnswer = await fetch(`${origin}/api/canvases`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Browser E2E' }),
+  })
+  const webCanvas = await webCanvasAnswer.json()
+  expect(
+    webCanvasAnswer.status === 200 && webCanvas.role === 'edit',
+    'browser canvas creation did not return an editable canvas',
+  )
+  const webFrameAnswer = await fetch(`${origin}/api/canvases/${webCanvas.id}/frames`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Browser frame', html: '<h1>browser</h1>', width: 800, height: 600 }),
+  })
+  const webFrame = await webFrameAnswer.json()
+  expect(webFrameAnswer.status === 200 && webFrame.html === '<h1>browser</h1>', 'browser frame creation failed')
+  const browserJoin = await new Promise((resolvePromise, rejectPromise) => {
+    const socket = new WebSocket(`${origin.replace(/^http/, 'ws')}/ws`)
+    const timer = setTimeout(() => rejectPromise(new Error('browser websocket did not answer init')), 4000)
+    socket.on('open', () =>
+      socket.send(
+        JSON.stringify({
+          type: 'join',
+          canvasId: webCanvas.id,
+          clientId: 'native-e2e',
+          name: 'Native E2E',
+          kind: 'user',
+        }),
+      ),
+    )
+    socket.on('message', (data) => {
+      clearTimeout(timer)
+      socket.close()
+      resolvePromise(JSON.parse(String(data)))
+    })
+    socket.on('error', rejectPromise)
+  })
+  expect(
+    browserJoin.type === 'init' && browserJoin.canvas.frames.length === 1,
+    'browser websocket did not initialize the canvas',
+  )
+
   const linked = run(['link', '--create', 'Native E2E'])
   const canvasId = linked.canvas.id
   expect(typeof canvasId === 'string' && canvasId.length > 0, 'link did not create a canvas')

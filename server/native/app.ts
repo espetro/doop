@@ -1,7 +1,7 @@
 import { serve } from '@hono/node-server'
-import { Hono } from 'hono'
+import { Hono, type Context, type HonoRequest } from 'hono'
 import { TrieRouter } from 'hono/router/trie-router'
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { composeFrameHtml } from '../../shared/frameCompose.ts'
@@ -18,7 +18,7 @@ import {
 } from '../../shared/exportScale.ts'
 import { renderFrameImage } from './render.ts'
 import { id, now, openNativeDb, touchToken } from './db.ts'
-import type { FrameMeta, NativeCanvas, NativeComponent, NativeFrame, NativeToken } from './types.ts'
+import type { FrameMeta, NativeCanvas, NativeComment, NativeComponent, NativeFrame, NativeToken } from './types.ts'
 import { NativeRooms } from './ws.ts'
 import type { IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
@@ -637,6 +637,205 @@ const escapeHtml = (value: string): string =>
     (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char,
   )
 
+const SESSION_COOKIE = 'better-auth.session_token'
+const cookieSecure = ORIGIN.startsWith('https:') ? '; Secure' : ''
+
+const cookiesOf = (header: string | undefined): Record<string, string> => {
+  const cookies: Record<string, string> = {}
+  for (const part of header?.split(';') ?? []) {
+    const at = part.indexOf('=')
+    if (at > 0) cookies[part.slice(0, at).trim()] = decodeURIComponent(part.slice(at + 1).trim())
+  }
+  return cookies
+}
+
+const passwordHash = (password: string, salt = randomBytes(12).toString('base64url')) =>
+  `${salt}:${createHash('sha256').update(`${salt}:${password}`).digest('hex')}`
+
+const passwordMatches = (password: string, stored: string) => {
+  const [salt, expected] = stored.split(':')
+  if (!salt || !expected) return false
+  const actual = passwordHash(password, salt).split(':')[1] ?? ''
+  return actual.length === expected.length && timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+}
+
+const userDoc = (user: {
+  id: string
+  name: string
+  email: string
+  image?: string
+  createdAt: number
+  updatedAt: number
+}) => ({
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  emailVerified: true,
+  image: user.image ?? null,
+  createdAt: iso(user.createdAt),
+  updatedAt: iso(user.updatedAt),
+})
+
+const sessionDoc = (session: { token: string; userId: string; expiresAt: number; createdAt: number }) => ({
+  id: session.token,
+  token: session.token,
+  userId: session.userId,
+  expiresAt: iso(session.expiresAt),
+  createdAt: iso(session.createdAt),
+  updatedAt: iso(session.createdAt),
+})
+
+const setSessionCookie = (c: Context, token: string, maxAge: number) => {
+  c.header(
+    'set-cookie',
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${cookieSecure}`,
+  )
+}
+
+const sessionFrom = (header: string | undefined) => {
+  const token = cookiesOf(header)[SESSION_COOKIE]
+  return token ? db.sessionFor(token) : undefined
+}
+
+const sessionPayload = (session: { token: string; userId: string; expiresAt: number; createdAt: number }) => {
+  const user = db.userById(session.userId)
+  return user ? { session: sessionDoc(session), user: userDoc(user) } : undefined
+}
+
+const authError = (c: Context, status: number, code: string, message: string) =>
+  c.json({ code, message }, status as 400)
+
+const readJsonBody = async (req: HonoRequest): Promise<Record<string, unknown>> => {
+  const body = await req.json().catch(() => ({}))
+  return body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {}
+}
+
+const issueSession = (c: Context, userId: string) => {
+  const session = db.createSession(userId)
+  setSessionCookie(c, session.token, Math.floor((session.expiresAt - now()) / 1000))
+  return session
+}
+
+app.get('/api/auth/get-session', (c) => {
+  const session = sessionFrom(c.req.header('cookie'))
+  const payload = session ? sessionPayload(session) : undefined
+  return payload ? c.json(payload) : c.json(null)
+})
+
+app.post('/api/auth/dev-login', (c) => {
+  const user = db.ensureLocalUser()
+  const session = issueSession(c, user.id)
+  return c.json({ ...sessionPayload(session), token: session.token })
+})
+
+app.post('/api/auth/sign-up/email', async (c) => {
+  const body = await readJsonBody(c.req)
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body.password === 'string' ? body.password : ''
+  const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : email.split('@')[0] || 'Designer'
+  if (!email.includes('@')) return authError(c, 400, 'INVALID_EMAIL', 'invalid email')
+  if (password.length < 8) return authError(c, 400, 'PASSWORD_TOO_SHORT', 'password must be at least 8 characters')
+  if (db.userByEmail(email)) return authError(c, 400, 'USER_ALREADY_EXISTS', 'a user with this email already exists')
+  const user = db.createUser(name, email, passwordHash(password))
+  const session = issueSession(c, user.id)
+  return c.json({ ...sessionPayload(session), token: session.token })
+})
+
+app.post('/api/auth/sign-in/email', async (c) => {
+  const body = await readJsonBody(c.req)
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body.password === 'string' ? body.password : ''
+  const user = email ? db.userByEmail(email) : undefined
+  if (!user || !passwordMatches(password, user.passwordHash))
+    return authError(c, 401, 'INVALID_EMAIL_OR_PASSWORD', 'invalid email or password')
+  const session = issueSession(c, user.id)
+  return c.json({ ...sessionPayload(session), token: session.token })
+})
+
+app.post('/api/auth/sign-out', (c) => {
+  const token = cookiesOf(c.req.header('cookie'))[SESSION_COOKIE]
+  if (token) db.deleteSession(token)
+  setSessionCookie(c, '', 0)
+  return c.json({ success: true })
+})
+
+app.post('/api/auth/update-user', async (c) => {
+  const session = sessionFrom(c.req.header('cookie'))
+  const user = session ? db.userById(session.userId) : undefined
+  if (!session || !user) return authError(c, 401, 'UNAUTHORIZED', 'unauthorized')
+  const body = await readJsonBody(c.req)
+  if (typeof body.name === 'string' && body.name.trim()) user.name = body.name.trim()
+  if (typeof body.image === 'string') user.image = body.image
+  db.saveUser(user)
+  return c.json({ status: true, user: userDoc(user) })
+})
+
+app.post('/api/auth/change-password', async (c) => {
+  const session = sessionFrom(c.req.header('cookie'))
+  const user = session ? db.userById(session.userId) : undefined
+  if (!session || !user) return authError(c, 401, 'UNAUTHORIZED', 'unauthorized')
+  const body = await readJsonBody(c.req)
+  const current = typeof body.currentPassword === 'string' ? body.currentPassword : ''
+  const next = typeof body.newPassword === 'string' ? body.newPassword : ''
+  if (!passwordMatches(current, user.passwordHash)) return authError(c, 400, 'INVALID_PASSWORD', 'invalid password')
+  if (next.length < 8) return authError(c, 400, 'PASSWORD_TOO_SHORT', 'password must be at least 8 characters')
+  user.passwordHash = passwordHash(next)
+  db.saveUser(user)
+  if (body.revokeOtherSessions === true) db.deleteOtherSessions(user.id, session.token)
+  return c.json({ status: true })
+})
+
+app.get('/api/auth/list-accounts', (c) => {
+  const session = sessionFrom(c.req.header('cookie'))
+  const user = session ? db.userById(session.userId) : undefined
+  if (!user) return authError(c, 401, 'UNAUTHORIZED', 'unauthorized')
+  return c.json(
+    user.passwordHash ? [{ id: `credential-${user.id}`, providerId: 'credential', accountId: user.id }] : [],
+  )
+})
+
+for (const path of ['/api/auth/send-verification-email', '/api/auth/request-password-reset'])
+  app.post(path, (c) => c.json({ status: true }))
+
+app.post('/api/auth/reset-password', (c) =>
+  authError(c, 400, 'INVALID_TOKEN', 'password reset email is not configured on this local server'),
+)
+
+app.post('/api/account-exists', async (c) => {
+  const body = await readJsonBody(c.req)
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+  return c.json({ exists: !!email && !!db.userByEmail(email) })
+})
+
+app.get('/api/locale-config', (c) => c.json({ defaultLocale: 'en' }))
+app.get('/api/analytics-config', (c) => c.json({ enabled: false }))
+app.get('/api/oidc-config', (c) =>
+  c.json({ enabled: false, emailPasswordSignup: true, emailPasswordSignin: true, social: [] }),
+)
+
+app.get('/api/me', (c) => {
+  const session = sessionFrom(c.req.header('cookie'))
+  const payload = session ? sessionPayload(session) : undefined
+  if (!payload) return c.json({ error: 'unauthorized' }, 401)
+  return c.json({
+    id: payload.user.id,
+    name: payload.user.name,
+    email: payload.user.email,
+    ...(payload.user.image ? { image: payload.user.image } : {}),
+    admin: false,
+    plan: 'free',
+    billing: false,
+    feedback: false,
+  })
+})
+
+app.get('/api/welcome', (c) => {
+  const session = sessionFrom(c.req.header('cookie'))
+  if (!session) return c.redirect('/auth')
+  const canvas = db.listCanvasDocs()[0]
+  return canvas ? c.redirect(`/c/${canvas.id}`) : c.redirect('/')
+})
+
 app.get('/cli/connect', (c) => {
   const request = parseCliConnectQuery(c.req.url.split('?')[1] ?? '')
   if (!request) return c.text('this link is not from the doop CLI', 400)
@@ -775,7 +974,7 @@ api.put('/frames/:id/html', async (c) => {
 })
 
 api.post('/canvases/:id/frames', async (c) => {
-  const canvas = db.getCanvas(c.req.param('id'))
+  const canvas = db.getCanvas(c.req.param('id') ?? '')
   if (!canvas) return c.json({ error: { code: 'not_found', message: `no canvas ${c.req.param('id')}` } }, 404)
   const agent = authOf(c.req.header('authorization'))
   const at = now()
@@ -806,6 +1005,460 @@ api.post('/canvases/:id/frames', async (c) => {
 })
 
 app.route('/api/v1', api)
+
+const webActor = (c: Context): { name: string; userId?: string } | undefined => {
+  const agent = authOf(c.req.header('authorization'))
+  if (agent) return agent
+  const session = sessionFrom(c.req.header('cookie'))
+  const user = session ? db.userById(session.userId) : undefined
+  return user ? { name: user.name, userId: user.id } : undefined
+}
+
+const requireWebActor = (c: Context) => {
+  const actor = webActor(c)
+  return actor ?? undefined
+}
+
+const wireApproval = (status: string) =>
+  status === 'ready_for_dev' ? { status: 'ready_for_dev', by: 'local', byName: 'local', at: now() } : null
+
+const wireFrame = (frame: NativeFrame) => ({
+  id: frame.id,
+  canvasId: frame.canvasId,
+  ...(frame.pageId ? { pageId: frame.pageId } : {}),
+  name: frame.name,
+  x: frame.x,
+  y: frame.y,
+  width: frame.width,
+  height: frame.height,
+  html: frame.html,
+  createdAt: frame.createdAt,
+  updatedAt: frame.updatedAt,
+  updatedBy: frame.updatedBy,
+  ...(frame.hidden ? { hidden: true } : {}),
+  approval: wireApproval(frame.approvalStatus),
+})
+
+const wireCanvas = (canvas: NativeCanvas) => ({
+  id: canvas.id,
+  name: canvas.name,
+  ownerId: webOwnerId,
+  role: 'edit',
+  linkAccess: 'edit',
+  createdAt: canvas.createdAt,
+  updatedAt: canvas.updatedAt,
+  frames: db.framesOf(canvas.id).map(wireFrame),
+  pages: canvas.pages,
+  guides: [],
+  guidelines: [],
+  tokens: canvas.tokens,
+  tokenThemes: [],
+  references: [],
+  components: canvas.components,
+})
+
+const canvasMeta = (canvas: NativeCanvas) => {
+  const frames = db.framesOf(canvas.id)
+  return {
+    id: canvas.id,
+    name: canvas.name,
+    ownerId: webOwnerId,
+    createdAt: canvas.createdAt,
+    updatedAt: canvas.updatedAt,
+    frameCount: frames.length,
+    ...(frames[0] ? { previewFrameId: frames[0].id } : {}),
+    agents: [],
+    people: [{ id: webOwnerId, name: 'Local designer' }],
+  }
+}
+
+const webOwnerId = 'native-local-user'
+
+rooms.initCanvas = (canvasId) => {
+  const canvas = db.getCanvas(canvasId)
+  return canvas ? { canvas: wireCanvas(canvas), loadedPageIds: canvas.pages.map((page) => page.id) } : undefined
+}
+
+const webAuth = (c: Context): Response | undefined =>
+  requireWebActor(c) ? undefined : c.json({ error: 'unauthorized' }, 401)
+
+const broadcastActor = (actor: { name: string; userId?: string } | undefined) => ({
+  clientId: actor?.userId ?? actor?.name ?? 'native',
+  ...(actor?.userId ? { userId: actor.userId } : {}),
+  name: actor?.name ?? 'Designer',
+  color: '#2563eb',
+  kind: 'user',
+})
+
+const canvasOr404 = (c: Context) => {
+  const canvas = db.getCanvas(c.req.param('id') ?? '')
+  return canvas ?? undefined
+}
+
+app.get('/api/canvases', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  return c.json(db.listCanvasDocs().map(canvasMeta))
+})
+
+app.post('/api/canvases', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const body = await readJsonBody(c.req)
+  const canvas = db.createCanvas(typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Untitled')
+  return c.json(wireCanvas(canvas))
+})
+
+app.get('/api/canvases/home', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = db.listCanvasDocs()[0] ?? db.createCanvas('My first canvas')
+  return c.json({ canvasId: canvas.id })
+})
+
+app.get('/api/canvases/:id', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  return canvas ? c.json(wireCanvas(canvas)) : c.json({ error: 'not found' }, 404)
+})
+
+app.patch('/api/canvases/:id', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (typeof body.name === 'string' && body.name.trim()) canvas.name = body.name.trim()
+  saveCanvas(canvas)
+  return c.json(wireCanvas(canvas))
+})
+
+app.delete('/api/canvases/:id', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  db.deleteCanvas(canvas.id)
+  return c.body(null, 204)
+})
+
+app.post('/api/canvases/:id/duplicate', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const copy = db.createCanvas(`${canvas.name} copy`)
+  copy.pages = structuredClone(canvas.pages)
+  copy.tokens = structuredClone(canvas.tokens)
+  copy.components = structuredClone(canvas.components)
+  copy.statuses = structuredClone(canvas.statuses)
+  db.saveCanvas(copy)
+  for (const frame of db.framesOf(canvas.id)) {
+    db.saveFrame({ ...structuredClone(frame), id: id('f'), canvasId: copy.id, createdAt: now(), updatedAt: now() })
+  }
+  return c.json({ id: copy.id })
+})
+
+app.put('/api/canvases/:id/pages', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (!Array.isArray(body.pages)) return c.json({ error: 'pages must be an array' }, 400)
+  canvas.pages = body.pages
+    .filter((page) => page && typeof page === 'object')
+    .map((page) => {
+      const input = page as Record<string, unknown>
+      return {
+        id: typeof input.id === 'string' ? input.id : id('p'),
+        name: typeof input.name === 'string' ? input.name : 'Page',
+        ...(typeof input.startFrameId === 'string' ? { startFrameId: input.startFrameId } : {}),
+        ...(typeof input.background === 'string' ? { background: input.background } : {}),
+      }
+    })
+  saveCanvas(canvas)
+  return c.json({ pages: canvas.pages })
+})
+
+app.put('/api/canvases/:id/background', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  const pageId = typeof body.pageId === 'string' ? body.pageId : ''
+  const page = canvas.pages.find((entry) => entry.id === pageId)
+  if (!page) return c.json({ error: 'no page' }, 404)
+  if (typeof body.background === 'string') page.background = body.background
+  else delete page.background
+  saveCanvas(canvas)
+  return c.json({ ok: true })
+})
+
+app.put('/api/canvases/:id/flow-start', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  const page = canvas.pages.find((entry) => entry.id === body.pageId)
+  if (!page) return c.json({ error: 'no page' }, 404)
+  if (typeof body.frameId === 'string') page.startFrameId = body.frameId
+  else delete page.startFrameId
+  saveCanvas(canvas)
+  return c.json({ ok: true })
+})
+
+app.get('/api/canvases/:id/activity', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  return c.json([])
+})
+
+app.post('/api/canvases/:id/frames', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const actor = requireWebActor(c)
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  const page = canvas.pages.find((entry) => entry.id === body.pageId) ?? canvas.pages[0]
+  if (!page) return c.json({ error: 'canvas has no page' }, 400)
+  const at = now()
+  const frame: NativeFrame = {
+    id: id('f'),
+    canvasId: canvas.id,
+    pageId: page.id,
+    name: typeof body.name === 'string' && body.name ? body.name : 'Frame',
+    x: typeof body.x === 'number' ? body.x : 0,
+    y: typeof body.y === 'number' ? body.y : 0,
+    width: typeof body.width === 'number' ? body.width : 1440,
+    height: typeof body.height === 'number' ? body.height : 900,
+    html: typeof body.html === 'string' ? body.html : '',
+    approvalStatus: 'draft',
+    hidden: body.hidden === true,
+    version: 1,
+    createdAt: at,
+    updatedAt: at,
+    updatedBy: actor?.name ?? 'local',
+  }
+  db.saveFrame(frame)
+  saveCanvas(canvas)
+  rooms.broadcast(canvas.id, { type: 'frame:created', frame: wireFrame(frame), actor: broadcastActor(actor) })
+  return c.json(wireFrame(frame))
+})
+
+app.get('/api/frames/:id', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const frame = db.getFrame(c.req.param('id'))
+  return frame ? c.json(wireFrame(frame)) : c.json({ error: 'not found' }, 404)
+})
+
+app.patch('/api/frames/:id', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const actor = requireWebActor(c)
+  const frame = db.getFrame(c.req.param('id'))
+  if (!frame) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (typeof body.name === 'string') frame.name = body.name
+  for (const key of ['x', 'y', 'width', 'height'] as const)
+    if (typeof body[key] === 'number' && Number.isFinite(body[key])) frame[key] = body[key] as number
+  if (typeof body.pageId === 'string') frame.pageId = body.pageId
+  if (typeof body.hidden === 'boolean') frame.hidden = body.hidden
+  if (typeof body.html === 'string') {
+    frame.html = body.html
+    frame.version += 1
+  }
+  frame.updatedAt = now()
+  frame.updatedBy = actor?.name ?? 'local'
+  db.saveFrame(frame)
+  rooms.broadcast(frame.canvasId, { type: 'frame:updated', frame: wireFrame(frame), actor: broadcastActor(actor) })
+  return c.json(wireFrame(frame))
+})
+
+app.delete('/api/frames/:id', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const frame = db.getFrame(c.req.param('id'))
+  if (!frame) return c.json({ error: 'not found' }, 404)
+  db.deleteFrame(frame.id)
+  rooms.broadcast(frame.canvasId, { type: 'frame:deleted', frameId: frame.id, actor: broadcastActor(webActor(c)) })
+  return c.body(null, 204)
+})
+
+app.put('/api/frames/:id/approval', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const frame = db.getFrame(c.req.param('id'))
+  if (!frame) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  frame.approvalStatus = body.status === 'ready_for_dev' ? 'ready_for_dev' : 'draft'
+  frame.updatedAt = now()
+  db.saveFrame(frame)
+  return c.json({ ok: true })
+})
+
+app.get('/api/frames/:id/versions', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const frame = db.getFrame(c.req.param('id'))
+  if (!frame) return c.json({ error: 'not found' }, 404)
+  return c.json([])
+})
+
+app.post('/api/canvases/:id/assets', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const bytes = Buffer.from(await c.req.arrayBuffer())
+  const mime = c.req.header('content-type')?.split(';')[0] || 'application/octet-stream'
+  const asset = db.saveAsset(canvas.id, sniffMime(bytes, mime), bytes)
+  return c.json({ url: `/a/${asset.id}`, mime: asset.mime, size: bytes.length })
+})
+
+app.put('/api/canvases/:id/tokens', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const actor = requireWebActor(c)
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (!Array.isArray(body.tokens)) return c.json({ error: 'tokens must be an array' }, 400)
+  const tokens: NativeToken[] = []
+  for (const [index, value] of body.tokens.entries()) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return c.json({ error: 'invalid token' }, 400)
+    const token = normalizeToken(value as Record<string, unknown>, index, actor?.name ?? 'local')
+    if (typeof token === 'string') return c.json({ error: token }, 400)
+    tokens.push(token)
+  }
+  canvas.tokens = tokens
+  saveCanvas(canvas)
+  return c.json({ tokens: canvas.tokens })
+})
+
+app.delete('/api/canvases/:id/tokens/:name', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const canvas = canvasOr404(c)
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const name = decodeURIComponent(c.req.param('name'))
+  canvas.tokens = canvas.tokens.filter((token) => token.name !== name)
+  canvas.tokens.forEach((token, index) => (token.order = index))
+  saveCanvas(canvas)
+  return c.json({ tokens: canvas.tokens })
+})
+
+const wireComment = (comment: NativeComment) => ({
+  id: comment.id,
+  canvasId: comment.canvasId,
+  ...(comment.frameId ? { frameId: comment.frameId } : {}),
+  ...(comment.elementId ? { elementId: comment.elementId } : {}),
+  ...(comment.parentId ? { parentId: comment.parentId } : {}),
+  snippet: '',
+  from: comment.from,
+  text: comment.text,
+  at: comment.at,
+  ...(comment.resolvedAt ? { resolvedAt: comment.resolvedAt, resolvedBy: comment.from } : {}),
+})
+
+app.get('/api/canvases/:id/comments', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  return c.json(db.listComments(c.req.param('id'), undefined, true).map(wireComment))
+})
+
+app.get('/api/frames/:id/comments', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  return c.json(
+    db
+      .listComments(db.getFrame(c.req.param('id'))?.canvasId ?? '', undefined, true)
+      .filter((comment) => comment.frameId === c.req.param('id'))
+      .map(wireComment),
+  )
+})
+
+app.post('/api/frames/:id/comments', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const actor = requireWebActor(c)
+  const frame = db.getFrame(c.req.param('id'))
+  if (!frame) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (typeof body.text !== 'string' || !body.text.trim()) return c.json({ error: 'text is required' }, 400)
+  const comment = db.addComment(
+    frame.canvasId,
+    body.text,
+    actor?.name ?? 'local',
+    typeof body.parentId === 'string' ? body.parentId : undefined,
+  )
+  return c.json(wireComment(comment))
+})
+
+app.post('/api/comments/:id/resolve', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const comment = db.resolveComment(c.req.param('id'))
+  return comment ? c.json(wireComment(comment)) : c.json({ error: 'not found' }, 404)
+})
+
+app.post('/api/comments/:id/reopen', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  return c.json({ error: 'comment reopen is not implemented in the native data plane' }, 501)
+})
+
+app.delete('/api/comments/:id', (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  db.deleteComment(c.req.param('id'))
+  return c.body(null, 204)
+})
+
+app.get('/api/canvases/:id/fonts', (c) => {
+  const denied = webAuth(c)
+  return denied ?? c.json([])
+})
+
+app.get('/api/canvases/:id/library', (c) => {
+  const denied = webAuth(c)
+  return (
+    denied ??
+    c.json({
+      billing: false,
+      entitled: true,
+      canPublish: true,
+      library: false,
+      changes: [],
+      updates: [],
+      behind: [],
+    })
+  )
+})
+
+const jsonStub = (path: string, body: unknown) => {
+  app.get(path, (c) => {
+    const denied = webAuth(c)
+    return denied ?? c.json(body)
+  })
+}
+jsonStub('/api/workspaces', [])
+jsonStub('/api/workspaces/current', null)
+jsonStub('/api/me/canvases', [])
+jsonStub('/api/shared-canvases', [])
+jsonStub('/api/me/activity', { items: [], nextCursor: null })
+jsonStub('/api/notification-settings', { comments: true, assignments: true, presence: true })
+jsonStub('/api/agents', { agents: [], runningCount: 0, autoRun: false })
+jsonStub('/api/billing', { enabled: false, plan: 'free' })
+jsonStub('/api/github/status', { configured: false })
+jsonStub('/api/agent-allowance', { used: 0, limit: 0, connected: true, byoModel: true, onOwnAccount: true })
+jsonStub('/api/agent-runners', { runners: [] })
+jsonStub('/api/fonts', [])
 
 app.put('/u/:token', async (c) => {
   const ticket = db.takeTicket(c.req.param('token'))
