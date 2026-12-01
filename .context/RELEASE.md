@@ -216,6 +216,14 @@ organisation `doop-design`, this repository and the workflow file `publish-cli.y
 new configuration allows only `npm stage publish`, which waits for a maintainer's approval). A new configuration
 expires unless its first publish succeeds within two days, so set it up just before the first tagged release.
 
+## Scriptc-native server (experimental)
+
+`server/native/` is the scriptc-native backend proof; it is not part of the npm CLI package. Push a tag
+`native-v<version>` and `.github/workflows/native-release.yml` builds `public/native/doopd` and the native CLI
+`public/cli/doop` on macOS arm64 and Linux x64 with scriptc 0.4.17, packages each pair as
+`doop-native-<version>-<platform>.tar.gz`, writes `SHA256SUMS`, and attaches them to a prerelease. The binaries are
+unsigned; `docs/scriptc-native.md` has the run and boundary contract.
+
 ## Codex desktop setup
 
 Connect AI → Codex can register Doop directly in the shared Codex config through

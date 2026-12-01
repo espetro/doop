@@ -1,0 +1,75 @@
+# Cuts a prerelease for the scriptc-native server (server/native) from a `native-v*` tag.
+# Each build job compiles doopd and the native CLI, then the release job attaches both
+# platform tarballs and SHA256SUMS to one GitHub prerelease.
+name: Native server release
+
+on:
+  push:
+    tags: ['native-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            asset: macos-arm64
+          - os: ubuntu-24.04
+            asset: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Install scriptc
+        run: |
+          bun install --global --trust scriptc@0.4.17
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+      - name: Verify scriptc
+        run: scriptc --version
+      - name: Build the native server and CLI
+        run: |
+          bun run build:cli:native
+          bun run build:native
+      - name: Package the binaries
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#native-v}"
+          stage="release/${version}-${{ matrix.asset }}"
+          mkdir -p release-artifacts "$stage"
+          cp public/native/doopd "$stage/doopd"
+          cp public/cli/doop "$stage/doop"
+          tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doop-native-${{ matrix.asset }}
+          path: release-artifacts/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksum the assets
+        working-directory: artifacts
+        run: sha256sum ./*.tar.gz > SHA256SUMS
+      - name: Publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#native-v}"
+          gh release create "$TAG" artifacts/* \
+            --title "Doop native server ${version}" \
+            --notes "Experimental scriptc-native Doop server (\`doopd\`) and native CLI (\`doop\`) for ${version}. Assets are unsigned macOS arm64 and Linux x64 tarballs; SHA256SUMS has the checksums. See docs/scriptc-native.md at the tag for build, run and boundary details." \
+            --prerelease \
+            --latest=false
