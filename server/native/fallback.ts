@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 export interface FallbackSession {
   token: string
@@ -11,6 +11,11 @@ export interface FallbackSession {
     name: string
     email: string
     image?: string
+  }
+  agentKey?: {
+    secret: string
+    name: string
+    createdAt: number
   }
 }
 
@@ -54,9 +59,45 @@ export class NodeFallback {
           email: session.user.email,
           ...(session.user.image ? { image: session.user.image } : {}),
         },
+        ...(session.agentKey ? { agentKey: session.agentKey } : {}),
       }),
     }).catch(() => undefined)
     if (response?.ok) this.mirrored.add(session.token)
+  }
+
+  async callMcp(
+    method: string,
+    params: Record<string, unknown>,
+    secret: string,
+    session: FallbackSession,
+  ): Promise<unknown> {
+    const base = await this.baseUrl()
+    if (!base) return undefined
+    /* upstream only accepts long dpk secrets; the loopback development key is
+       deliberately short, so bridge a deterministic long alias for it */
+    const upstreamSecret = /^dpk_[\w-]{20,}$/.test(secret)
+      ? secret
+      : `${secret}-${createHash('sha256').update(secret).digest('hex').slice(0, 32)}`
+    const bridged = {
+      ...session,
+      ...(session.agentKey ? { agentKey: { ...session.agentKey, secret: upstreamSecret } } : {}),
+    }
+    await this.mirrorSession(bridged)
+    const response = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${upstreamSecret}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    }).catch(() => undefined)
+    if (!response) return undefined
+    const payload = (await response.json().catch(() => undefined)) as
+      { result?: unknown; error?: { message?: string } } | undefined
+    if (!payload) return undefined
+    if (payload.error) throw new Error(payload.error.message ?? 'upstream MCP fallback failed')
+    return payload.result
   }
 
   private childBaseUrl(): string | undefined {
