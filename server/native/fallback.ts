@@ -81,7 +81,7 @@ export class NodeFallback {
     // eslint-disable-next-line no-restricted-syntax -- the native executable cannot import the production environment graph
     const nodeExecutable = process.env.DOOP_NODE ?? 'node'
     const child = spawn(nodeExecutable, [script], {
-      cwd: dirname(script),
+      cwd: process.cwd(),
       env: {
         // eslint-disable-next-line no-restricted-syntax -- the native executable cannot import the production environment graph
         ...process.env,

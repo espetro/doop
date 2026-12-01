@@ -5,7 +5,7 @@
  * The harness writes raw JSON and a compact Markdown table into --out.
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, cpSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { join, resolve } from 'node:path'
@@ -19,6 +19,7 @@ const outDir = resolve(args.get('--out') ?? join(process.cwd(), 'bench-results')
 const durationMs = Number(args.get('--duration-ms') ?? 8000)
 const concurrency = Number(args.get('--concurrency') ?? 16)
 const startupRuns = Number(args.get('--startup-runs') ?? 4)
+const nativePackageDir = args.get('--native-package-dir') ? resolve(args.get('--native-package-dir')) : undefined
 
 if (!existsSync(join(mainRepo, 'server', 'index.ts'))) throw new Error(`main checkout not found at ${mainRepo}`)
 if (!existsSync(nativeBin)) throw new Error(`native server binary not found at ${nativeBin}`)
@@ -318,6 +319,17 @@ async function measureScenario(label, proc, request, repeats = 2) {
   }
 }
 
+function directorySize(path) {
+  if (!path || !existsSync(path)) return 0
+  let total = 0
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    const child = join(path, entry.name)
+    if (entry.isDirectory()) total += directorySize(child)
+    else if (entry.isFile()) total += statSync(child).size
+  }
+  return total
+}
+
 const mb = (bytes) => bytes / 1024 / 1024
 const round = (value, digits = 2) => Number(value.toFixed(digits))
 const medianOf = (rows, key) => rows.map((row) => row[key]).sort((a, b) => a - b)[Math.floor(rows.length / 2)]
@@ -418,6 +430,14 @@ async function main() {
       }
     }
 
+    const packageSize = {
+      nativeInstallBytes: nativePackageDir ? directorySize(nativePackageDir) : 0,
+      upstreamNodeModulesBytes: directorySize(join(mainRepo, 'node_modules')),
+    }
+    packageSize.ratio = packageSize.nativeInstallBytes && packageSize.upstreamNodeModulesBytes
+      ? packageSize.nativeInstallBytes / packageSize.upstreamNodeModulesBytes
+      : 0
+
     const report = {
       generatedAt: new Date().toISOString(),
       environment: {
@@ -429,6 +449,7 @@ async function main() {
         durationMs,
         startupRuns,
       },
+      packageSize,
       startupRows,
       startupSummary,
       scenarioRows,
@@ -436,6 +457,14 @@ async function main() {
     writeFileSync(join(outDir, 'native-vs-main-benchmark.json'), JSON.stringify(report, null, 2))
 
     const lines = []
+    if (packageSize.nativeInstallBytes) {
+      lines.push('| package footprint | MiB |')
+      lines.push('|---|---:|')
+      lines.push(`| native release install files | ${round(mb(packageSize.nativeInstallBytes), 1)} |`)
+      lines.push(`| upstream production checkout node_modules (CI install) | ${round(mb(packageSize.upstreamNodeModulesBytes), 1)} |`)
+      lines.push(`| native / upstream footprint ratio | ${round(packageSize.ratio, 3)} |`)
+      lines.push('')
+    }
     lines.push('| startup | ready ms | RSS at ready | RSS after idle | peak RSS | startup CPU cores | idle CPU cores |')
     lines.push('|---|---:|---:|---:|---:|---:|---:|')
     for (const [key, row] of Object.entries(startupSummary))

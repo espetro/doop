@@ -48,9 +48,31 @@ jobs:
           cp public/cli/doop "$stage/doop"
           find dist -name '*.map' -delete
           cp -R dist "$stage/app-root/dist"
+          cp public/cli/doop "$stage/app-root/public/cli/doop"
           cp public/cli/doop.mjs "$stage/app-root/public/cli/doop.mjs"
           cp -R fallback "$stage/fallback"
           tar -czf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C "$stage" doopd doop app-root fallback
+      - name: Verify a clean tarball install
+        run: |
+          set -euo pipefail
+          version="${{ github.ref_name }}"
+          version="${version#native-v}"
+          mkdir verify
+          tar -xzf "release-artifacts/doop-native-${version}-${{ matrix.asset }}.tar.gz" -C verify
+          cd verify
+          PORT=4799 DOOP_NATIVE_DB="$PWD/verify.sqlite" ./doopd >verify.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:4799/healthz >healthz.json 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          grep -q '"native":true' healthz.json
+          curl -fsS http://127.0.0.1:4799/ >index.html
+          grep -qi '<html' index.html
+          kill $pid 2>/dev/null || true
+          trap - EXIT
+
       - uses: actions/upload-artifact@v4
         with:
           name: doop-native-${{ matrix.asset }}
