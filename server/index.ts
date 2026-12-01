@@ -104,6 +104,7 @@ import { resealSecrets } from './secretBackfill.ts'
 import { encryptionConfigured } from './secretBox.ts'
 import * as authSchema from './db/auth-schema.ts'
 import * as persist from './db/persist.ts'
+import { agentKeys as agentKeysTable } from './db/schema.ts'
 import { handleMcpRequest } from './mcp.ts'
 import { mountAgentApi } from './agentApi.ts'
 import { createImportedWebpageFrame } from './webpageImport.ts'
@@ -995,6 +996,7 @@ app.post('/api/native-session-bridge', async (req, res) => {
     token?: unknown
     expiresAt?: unknown
     user?: { id?: unknown; name?: unknown; email?: unknown; image?: unknown }
+    agentKey?: { secret?: unknown; name?: unknown; createdAt?: unknown }
   }
   if (
     typeof body.token !== 'string' ||
@@ -1040,6 +1042,21 @@ app.post('/api/native-session-bridge', async (req, res) => {
       updatedAt: at,
     })
     .onConflictDoUpdate({ target: authSchema.session.token, set: { userId, expiresAt: expiry, updatedAt: at } })
+  if (typeof body.agentKey?.secret === 'string') {
+    const secret = body.agentKey.secret
+    const createdAt = typeof body.agentKey.createdAt === 'number' ? body.agentKey.createdAt : Date.now()
+    await db
+      .insert(agentKeysTable)
+      .values({
+        id: `native-${createHash('sha256').update(secret).digest('hex')}`,
+        secretHash: createHash('sha256').update(secret).digest('hex'),
+        userId,
+        name: typeof body.agentKey.name === 'string' ? body.agentKey.name : 'native fallback key',
+        start: secret.slice(0, 8),
+        createdAt,
+      })
+      .onConflictDoNothing()
+  }
   res.json({ ok: true })
 })
 mountEditorPublicRoutes(app)

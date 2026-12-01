@@ -1341,6 +1341,41 @@ const tools: Record<string, Tool> = {
   },
 }
 
+const fallbackToolNames = new Set([
+  'export_layer',
+  'finish_repo_card',
+  'generate_image',
+  'get_reference',
+  'import_webpage',
+  'list_backgrounds',
+  'publish_library',
+  'read_repo_files',
+  'report_issue',
+  'restore_component',
+  'restore_component_version',
+  'search_icons',
+  'search_images',
+  'search_inspiration',
+  'search_logos',
+  'share_feedback',
+  'sync_component',
+  'take_repo_cards',
+  'update_instances',
+  'update_library_everywhere',
+  'upload_font',
+  'view_website',
+])
+
+const fallbackSessionForAgent = (agent: Authed) => {
+  const user = db.ensureLocalUser()
+  return {
+    token: `agent-${createHash('sha256').update(agent.key).digest('hex')}`,
+    expiresAt: now() + 24 * 60 * 60 * 1000,
+    user: { id: user.id, name: user.name, email: user.email, ...(user.image ? { image: user.image } : {}) },
+    agentKey: { secret: agent.key, name: agent.name, createdAt: now() },
+  }
+}
+
 const rpcResult = async (method: string, params: Record<string, unknown>, agent: Authed): Promise<unknown> => {
   if (method === 'tools/list')
     return {
@@ -1355,6 +1390,26 @@ const rpcResult = async (method: string, params: Record<string, unknown>, agent:
   const name = typeof params.name === 'string' ? params.name : ''
   const tool = tools[name]
   if (!tool) throw new Error(`Unknown tool ${name}`)
+  if (fallbackToolNames.has(name)) {
+    try {
+      const inputArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? { ...(params.arguments as Record<string, unknown>) }
+          : {}
+      if (typeof inputArgs.agent_name !== 'string') inputArgs.agent_name = agent.name
+      const forwarded = await nodeFallback.callMcp(
+        method,
+        { ...params, arguments: inputArgs },
+        agent.key,
+        fallbackSessionForAgent(agent),
+      )
+      if (forwarded !== undefined) return forwarded
+    } catch (error) {
+      return failure(
+        `system-node fallback could not complete ${name}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
   const args =
     params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
       ? (params.arguments as Record<string, unknown>)
