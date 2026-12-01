@@ -5,9 +5,18 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { composeFrameHtml } from '../../shared/frameCompose.ts'
-import { tokensCss, tokensMarkdown, tokensTailwind, isTokenType } from '../../shared/designTokens.ts'
+import { tokensCss, tokensMarkdown, tokensTailwind, isTokenType, themesOf } from '../../shared/designTokens.ts'
 import { cliCallbackURL, parseCliConnect, parseCliConnectQuery } from '../../shared/cliConnect.ts'
 import { GUIDE_TOPICS, guideFor, type GuideTopic } from '../guide.ts'
+import {
+  DEFAULT_EXPORT_SCALE,
+  exportPixelSize,
+  exportScaleSuffix,
+  fitExportScale,
+  fullFrameRenderScale,
+  parseExportScale,
+} from '../../shared/exportScale.ts'
+import { renderFrameImage } from './render.ts'
 import { id, now, openNativeDb, touchToken } from './db.ts'
 import type { FrameMeta, NativeCanvas, NativeComponent, NativeFrame, NativeToken } from './types.ts'
 import { NativeRooms } from './ws.ts'
@@ -32,9 +41,58 @@ interface Authed {
   name: string
 }
 
-const json = (value: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] })
-const text = (value: string) => ({ content: [{ type: 'text', text: value }] })
-const failure = (message: string) => ({ content: [{ type: 'text', text: `Error: ${message}` }], isError: true })
+interface McpResource {
+  uri: string
+  mimeType: string
+  blob: string
+}
+
+interface McpContent {
+  type: string
+  text?: string
+  data?: string
+  mimeType?: string
+  resource?: McpResource
+}
+
+interface McpResult {
+  content: McpContent[]
+  isError?: boolean
+}
+
+const json = (value: unknown): McpResult => ({ content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] })
+const text = (value: string): McpResult => ({ content: [{ type: 'text', text: value }] })
+const failure = (message: string): McpResult => ({
+  content: [{ type: 'text', text: `Error: ${message}` }],
+  isError: true,
+})
+const imageResult = (data: Buffer, mime: string, note: string): McpResult => ({
+  content: [
+    { type: 'image', data: data.toString('base64'), mimeType: mime },
+    { type: 'text', text: note },
+  ],
+})
+const pdfResult = (data: Buffer, canvasId: string, fileName: string): McpResult => ({
+  content: [
+    {
+      type: 'resource',
+      resource: {
+        uri: `doop://canvas/${canvasId}/${encodeURIComponent(fileName)}`,
+        mimeType: 'application/pdf',
+        blob: data.toString('base64'),
+      },
+    },
+    {
+      type: 'text',
+      text: JSON.stringify({
+        file_name: fileName,
+        bytes: data.length,
+        pages: 1,
+        note: 'The PDF is the embedded application/pdf resource (base64). Save it to disk as the file name above; the page is one frame at its own size, text stays selectable.',
+      }),
+    },
+  ],
+})
 
 const authOf = (header: string | undefined): Authed | undefined => {
   const secret = header?.startsWith('Bearer ') ? header.slice(7) : ''
@@ -130,6 +188,33 @@ const noCanvas = (canvasId: unknown) => failure(`no canvas ${String(canvasId)}`)
 const noFrame = (frameId: unknown) => failure(`no frame ${String(frameId)}`)
 
 const requireCanvas = (canvasId: unknown) => (typeof canvasId === 'string' ? db.getCanvas(canvasId) : undefined)
+
+const canvasForFrame = (frame: NativeFrame) => db.getCanvas(frame.canvasId)
+
+const renderError = (error: unknown) =>
+  failure(`render failed: ${error instanceof Error ? error.message : String(error)}`)
+
+const safeFileName = (value: string) => value.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'frame'
+
+const componentPreviewHtml = (component: NativeComponent): string => {
+  const style = component.css.trim() ? `<style>${component.css}</style>` : ''
+  const head = [...component.head.filter(Boolean), ...(style ? [style] : [])].join('\n')
+  const source = component.template.trim()
+  if (/^\s*<!doctype/i.test(source) || /<html[\s>]/i.test(source)) {
+    if (/<\/head\s*>/i.test(source)) return source.replace(/<\/head\s*>/i, `${head}</head>`)
+    const openingHead = /<head(?=[\s>])[^>]*>/i.exec(source)
+    if (openingHead)
+      return `${source.slice(0, openingHead.index + openingHead[0].length)}${head}${source.slice(openingHead.index + openingHead[0].length)}`
+    const openingHtml = /<html[^>]*>/i.exec(source)
+    if (openingHtml)
+      return `${source.slice(0, openingHtml.index + openingHtml[0].length)}<head>${head}</head>${source.slice(openingHtml.index + openingHtml[0].length)}`
+    const openingBody = /<body(?=[\s>])[^>]*>/i.exec(source)
+    if (openingBody)
+      return `${source.slice(0, openingBody.index)}<head>${head}</head>${source.slice(openingBody.index)}`
+    return `<!doctype html><html><head>${head}</head><body>${source.replace(/^\s*<!doctype[^>]*>/i, '')}</body></html>`
+  }
+  return `<!doctype html><html><head>${head}</head><body>${source}</body></html>`
+}
 
 interface Tool {
   description: string
@@ -409,35 +494,110 @@ const tools: Record<string, Tool> = {
         problems: [],
         width: frame.width,
         height: frame.height,
-        note: 'Native core static inspection: no browser renderer is attached.',
+        note: 'Native proof returns frame metadata only; use get_frame_screenshot for rendered pixels.',
       })
     },
   },
   export_frame: {
     description: 'Export frame as image or PDF',
-    run: (args) => {
+    run: async (args) => {
       const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
       if (!frame) return noFrame(args.frame_id)
+      const canvas = canvasForFrame(frame)
       const format = typeof args.format === 'string' ? args.format : 'png'
-      if (format === 'pdf')
-        return failure('PDF export needs the browser rendering service, which is outside the native core')
+      if (format !== 'png' && format !== 'jpg' && format !== 'pdf') return failure('format must be png, jpg or pdf')
+      if (format === 'pdf') {
+        if (Array.isArray(args.frame_ids) && args.frame_ids.length)
+          return failure('multi-frame PDF export is outside the native renderer proof')
+        try {
+          const rendered = await renderFrameImage(frame, canvas, { format: 'pdf' }, ORIGIN)
+          const fileName = `${safeFileName(canvas?.name ?? 'canvas')}-${safeFileName(frame.name)}.pdf`
+          return pdfResult(rendered.data, frame.canvasId, fileName)
+        } catch (error) {
+          return renderError(error)
+        }
+      }
+      const ext = format === 'jpg' ? 'jpg' : 'png'
+      const requested = fitExportScale(
+        { width: frame.width, height: frame.height },
+        parseExportScale(args.scale ?? DEFAULT_EXPORT_SCALE) ?? DEFAULT_EXPORT_SCALE,
+      )
+      const density = fullFrameRenderScale(
+        { width: Math.round(frame.width), height: Math.round(frame.height) },
+        requested,
+      )
+      const pixels = exportPixelSize({ width: Math.round(frame.width), height: Math.round(frame.height) }, density)
+      const quality = typeof args.quality === 'number' ? `&quality=${args.quality}` : ''
+      const suffix = ext === 'jpg' ? quality : ''
       return json({
-        image_url: `${ORIGIN}/i/${frame.id}.${format === 'jpg' ? 'jpg' : 'png'}`,
-        download_url: `${ORIGIN}/i/${frame.id}.${format === 'jpg' ? 'jpg' : 'png'}?download`,
-        scale: 1,
-        width: frame.width,
-        height: frame.height,
-        note: 'The native core needs an attached browser renderer before this URL returns pixels.',
+        image_url: `${ORIGIN}/i/${frame.id}.${ext}?scale=${requested}${suffix}`,
+        download_url: `${ORIGIN}/i/${frame.id}.${ext}?scale=${requested}${suffix}&download`,
+        scale: density,
+        width: pixels.width,
+        height: pixels.height,
+        note: 'Public URL, no auth needed. It re-renders when the frame changes.',
       })
     },
   },
   get_frame_screenshot: {
     description: 'Render a frame screenshot',
-    run: () => failure('screenshots need the browser rendering service, which is outside the native core'),
+    run: async (args) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      const scale = args.scale === 2 ? 2 : 1
+      try {
+        const rendered = await renderFrameImage(frame, canvasForFrame(frame), { format: 'png', scale }, ORIGIN)
+        return imageResult(
+          rendered.data,
+          'image/png',
+          `Screenshot of “${frame.name}” (${frame.width}×${frame.height}@${scale}x, html ${frame.html.length} bytes)`,
+        )
+      } catch (error) {
+        return renderError(error)
+      }
+    },
   },
   get_component_preview: {
     description: 'Render a component preview',
-    run: () => failure('component previews need the browser rendering service, which is outside the native core'),
+    run: async (args) => {
+      const canvas = requireCanvas(args.canvas_id)
+      if (!canvas) return noCanvas(args.canvas_id)
+      const ref = String(args.component ?? '')
+      const component = canvas.components.find(
+        (entry) => entry.id === ref || entry.name.toLowerCase() === ref.toLowerCase(),
+      )
+      if (!component) return failure(`no component ${ref}`)
+      const main = component.mainFrameId ? db.getFrame(component.mainFrameId) : undefined
+      const frame =
+        main ??
+        ({
+          id: `preview-${component.id}`,
+          canvasId: canvas.id,
+          pageId: canvas.pages[0]?.id ?? '',
+          name: component.name,
+          x: 0,
+          y: 0,
+          width: 800,
+          height: 600,
+          html: componentPreviewHtml(component),
+          approvalStatus: 'draft',
+          hidden: false,
+          version: component.rev,
+          createdAt: component.createdAt,
+          updatedAt: component.updatedAt,
+          updatedBy: 'native preview',
+        } satisfies NativeFrame)
+      try {
+        const rendered = await renderFrameImage(frame, canvas, { format: 'png', scale: 1 }, ORIGIN)
+        return imageResult(
+          rendered.data,
+          'image/png',
+          `${component.name} at revision ${component.rev}${main ? ' (main frame)' : ''}`,
+        )
+      } catch (error) {
+        return renderError(error)
+      }
+    },
   },
 }
 
@@ -571,7 +731,17 @@ api.get('/frames/:id/html', (c) => {
   const rendered = c.req.query('form') === 'rendered'
   const html =
     rendered && canvas
-      ? composeFrameHtml(frame.html, { tokens: canvas.tokens, themes: [], components: canvas.components })
+      ? composeFrameHtml(frame.html, {
+          tokens: canvas.tokens,
+          themes: themesOf(canvas.tokens),
+          components: canvas.components.map((component) => ({
+            id: component.id,
+            name: component.name,
+            template: component.template,
+            css: component.css,
+            head: component.head,
+          })),
+        })
       : frame.html
   c.header('content-type', 'text/html; charset=utf-8')
   c.header('etag', `"${frame.version}"`)
@@ -657,6 +827,42 @@ app.get('/a/:id', (c) => {
     "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
   )
   return c.body(Buffer.from(asset.dataBase64, 'base64'))
+})
+
+app.get('/i/:file', async (c) => {
+  const file = c.req.param('file')
+  const dot = file.lastIndexOf('.')
+  const format = dot >= 0 ? file.slice(dot + 1).toLowerCase() : ''
+  if (format !== 'png' && format !== 'jpg') return c.body('not found', 404)
+  const frame = db.getFrame(dot >= 0 ? file.slice(0, dot) : file)
+  if (!frame) return c.body('not found', 404)
+  if (c.req.query('element') || c.req.query('selector'))
+    return c.json({ error: 'layer export is outside the native renderer proof' }, 400)
+  const requested = fitExportScale(
+    { width: frame.width, height: frame.height },
+    parseExportScale(c.req.query('scale')) ?? 1,
+  )
+  const parsedQuality = Number(c.req.query('quality') ?? 90)
+  const quality = parsedQuality > 0 ? parsedQuality : 90
+  try {
+    const rendered = await renderFrameImage(
+      frame,
+      db.getCanvas(frame.canvasId),
+      { format, scale: requested, quality },
+      ORIGIN,
+    )
+    c.header('content-type', rendered.mime)
+    c.header('access-control-allow-origin', '*')
+    c.header('cache-control', 'public, max-age=300')
+    if (c.req.query('download'))
+      c.header(
+        'content-disposition',
+        `attachment; filename="${safeFileName(frame.name)}${exportScaleSuffix(rendered.scale)}.${format}"`,
+      )
+    return c.body(new Uint8Array(rendered.data))
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : String(error) }, 503)
+  }
 })
 
 const sniffMime = (bytes: Buffer, fallback: string): string => {

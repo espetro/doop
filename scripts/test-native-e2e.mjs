@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { URLSearchParams } from 'node:url'
@@ -167,6 +167,17 @@ try {
   writeFileSync(join(work, 'designs', 'pixel.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
   const assets = run(['asset', 'upload', 'designs/pixel.png'])
   expect(assets.assets[0]?.url?.includes('/a/'), 'asset upload did not return a URL')
+
+  if (process.env.DOOP_NATIVE_E2E_RENDER === '1') {
+    const shot = run(['screenshot', 'designs/home.html'])
+    const path = shot.file ? resolve(work, shot.file) : ''
+    expect(path && existsSync(path), 'screenshot did not write a file')
+    const png = readFileSync(path)
+    expect(
+      png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+      'screenshot was not a PNG',
+    )
+  }
 
   console.log('native e2e passed')
 } finally {
