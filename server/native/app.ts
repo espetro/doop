@@ -1052,6 +1052,172 @@ const tools: Record<string, Tool> = {
       return json({ ok: true, id: component?.id })
     },
   },
+  get_reference: {
+    description: 'Read a design reference',
+    run: () =>
+      unsupported('get_reference', 'reference capture and storage are not implemented in the native data plane yet'),
+  },
+  take_repo_cards: {
+    description: 'Take repository automation cards',
+    run: () =>
+      unsupported(
+        'take_repo_cards',
+        'repository cards belong to the upstream automation service; use the system-node fallback HTTP API',
+      ),
+  },
+  read_repo_files: {
+    description: 'Read files for a repository card',
+    run: () => unsupported('read_repo_files', 'repository-card file access belongs to the upstream automation service'),
+  },
+  finish_repo_card: {
+    description: 'Finish a repository automation card',
+    run: () => unsupported('finish_repo_card', 'repository cards belong to the upstream automation service'),
+  },
+  search_inspiration: {
+    description: 'Search design inspiration',
+    run: () =>
+      unsupported('search_inspiration', 'the upstream inspiration service is external to the local native server'),
+  },
+  export_layer: {
+    description: 'Export one layer of a frame as an image',
+    run: () =>
+      unsupported(
+        'export_layer',
+        'layer-level rendering is not implemented in the native renderer yet; export_frame is available',
+      ),
+  },
+  generate_image: {
+    description: 'Generate an image',
+    run: () =>
+      unsupported('generate_image', 'image generation requires upstream model-provider credentials and services'),
+  },
+  search_images: {
+    description: 'Search stock photos',
+    run: () => unsupported('search_images', 'stock-photo search requires upstream external-service credentials'),
+  },
+  search_icons: {
+    description: 'Search icons',
+    run: () => unsupported('search_icons', 'icon search requires upstream external-service access'),
+  },
+  search_logos: {
+    description: 'Search company logos',
+    run: () => unsupported('search_logos', 'logo search requires upstream external-service access'),
+  },
+  view_website: {
+    description: 'Inspect a website',
+    run: () => unsupported('view_website', 'browser-based website inspection is outside the native renderer'),
+  },
+  import_webpage: {
+    description: 'Import a webpage as a design',
+    run: () => unsupported('import_webpage', 'browser-based webpage import is outside the native renderer'),
+  },
+  insert_instance: {
+    description: 'Insert a component instance into frame HTML',
+    inputSchema: schema(
+      {
+        frame_id: stringSchema('Frame id'),
+        component: stringSchema('Component name or id'),
+        html_chunk: stringSchema('Optional serialized doop-use element'),
+      },
+      ['frame_id', 'component'],
+    ),
+    run: (args, agent) => {
+      const frame = typeof args.frame_id === 'string' ? db.getFrame(args.frame_id) : undefined
+      if (!frame) return noFrame(args.frame_id)
+      const canvas = db.getCanvas(frame.canvasId)
+      const ref = String(args.component ?? '')
+      const component = canvas?.components.find(
+        (entry) => entry.id === ref || entry.name.toLowerCase() === ref.toLowerCase(),
+      )
+      if (!component) return failure(`no component ${ref}`)
+      const insertion =
+        typeof args.html_chunk === 'string' && args.html_chunk.includes('<doop-use')
+          ? args.html_chunk
+          : `<doop-use component="${component.name}"></doop-use>`
+      frame.html = `${frame.html}\n${insertion}`
+      frame.version += 1
+      frame.updatedAt = now()
+      frame.updatedBy = agent.name
+      saveWrittenFrame(frame, agent, 'frame:updated')
+      return json({ ok: true, component: { id: component.id, name: component.name }, frame: wireFrame(frame) })
+    },
+  },
+  update_instances: {
+    description: 'Update component instances',
+    run: () =>
+      unsupported(
+        'update_instances',
+        'sparse component-instance overrides are not represented in the native component model yet',
+      ),
+  },
+  restore_component: {
+    description: 'Restore a deleted component',
+    run: () =>
+      unsupported(
+        'restore_component',
+        'native component deletion is currently durable and does not keep restorable tombstones',
+      ),
+  },
+  restore_component_version: {
+    description: 'Restore a component revision',
+    run: () => unsupported('restore_component_version', 'native components do not store revision history yet'),
+  },
+  import_component: {
+    description: 'Copy a component from another canvas',
+    inputSchema: schema(
+      {
+        canvas_id: stringSchema('Target canvas id'),
+        from_canvas_id: stringSchema('Source canvas id'),
+        component: stringSchema('Component name or id'),
+      },
+      ['canvas_id', 'from_canvas_id', 'component'],
+    ),
+    run: (args, agent) => {
+      const target = requireCanvas(args.canvas_id)
+      const source = requireCanvas(args.from_canvas_id)
+      if (!target) return noCanvas(args.canvas_id)
+      if (!source) return noCanvas(args.from_canvas_id)
+      const ref = String(args.component ?? '')
+      const sourceComponent = source.components.find(
+        (entry) => entry.id === ref || entry.name.toLowerCase() === ref.toLowerCase(),
+      )
+      if (!sourceComponent) return failure(`no component ${ref}`)
+      const at = now()
+      const copied: NativeComponent = {
+        ...sourceComponent,
+        id: id('cmp'),
+        canvasId: target.id,
+        rev: 1,
+        createdAt: at,
+        updatedAt: at,
+      }
+      target.components.push(copied)
+      saveCanvas(target)
+      rooms.broadcast(target.id, { type: 'component', actor: broadcastActor(agent) })
+      return json({ ok: true, component: { id: copied.id, name: copied.name } })
+    },
+  },
+  sync_component: {
+    description: 'Sync a linked library component',
+    run: () =>
+      unsupported(
+        'sync_component',
+        'library links and sync metadata are not implemented in the native component model yet',
+      ),
+  },
+  publish_library: {
+    description: 'Publish a component library',
+    run: () =>
+      unsupported('publish_library', 'workspace library publishing is outside the local native component data plane'),
+  },
+  update_library_everywhere: {
+    description: 'Update library imports everywhere',
+    run: () =>
+      unsupported(
+        'update_library_everywhere',
+        'workspace library publishing is outside the local native component data plane',
+      ),
+  },
   list_backgrounds: {
     description: 'List stock background images',
     run: () =>

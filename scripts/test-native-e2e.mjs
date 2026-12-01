@@ -152,6 +152,41 @@ try {
     'browser websocket did not initialize the canvas',
   )
 
+  const rpc = async (method, params = {}) => {
+    const response = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer dpk_dev_local', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    })
+    const payload = await response.json()
+    if (payload.error) throw new Error(`MCP ${method} failed: ${payload.error.message}`)
+    return payload.result
+  }
+  const listedTools = await rpc('tools/list')
+  const toolNames = listedTools.tools.map((tool) => tool.name).sort()
+  expect(toolNames.length === 69, `MCP tools/list exposed ${toolNames.length} tools, expected the 69-tool upstream inventory`)
+  for (const name of [
+    'create_frame',
+    'append_frame_html',
+    'edit_frame_html',
+    'set_frame_html',
+    'list_frame_versions',
+    'restore_frame_version',
+    'set_canvas_pages',
+    'insert_instance',
+    'update_instances',
+    'generate_image',
+    'view_website',
+  ])
+    expect(toolNames.includes(name), `MCP tools/list is missing ${name}`)
+  const toolsByName = Object.fromEntries(listedTools.tools.map((tool) => [tool.name, tool]))
+  expect(
+    toolsByName.create_frame.inputSchema.required?.includes('html') &&
+      toolsByName.append_frame_html.inputSchema.required?.includes('html_chunk') &&
+      toolsByName.edit_frame_html.inputSchema.required?.includes('old_str'),
+    'MCP frame-writing tools do not expose their upstream input contracts',
+  )
+
   const linked = run(['link', '--create', 'Native E2E'])
   const canvasId = linked.canvas.id
   expect(typeof canvasId === 'string' && canvasId.length > 0, 'link did not create a canvas')
