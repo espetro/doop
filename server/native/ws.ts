@@ -132,7 +132,8 @@ export class NativeRooms {
   private readonly members = new Map<string, RoomMember[]>()
 
   /** Produces the browser client's canvas document for a `/ws` join. */
-  initCanvas: (canvasId: string) => { canvas: unknown; loadedPageIds: string[] } | undefined = () => undefined
+  initCanvas: (canvasId: string) => { canvas: unknown; loadedPageIds: string[]; comments: unknown[] } | undefined =
+    () => undefined
 
   private presenceOf(member: RoomMember) {
     return {
@@ -166,7 +167,7 @@ export class NativeRooms {
       activity: [],
       tasks: [],
       feedback: [],
-      comments: [],
+      comments: init.comments,
       decisions: [],
       proposals: [],
       selfColor: member.color,

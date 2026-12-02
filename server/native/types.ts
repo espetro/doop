@@ -73,15 +73,25 @@ export interface NativeAsset {
   createdAt: number
 }
 
-export interface NativeComment {
-  id: string
-  canvasId: string
+export interface NativeCommentAnchor {
   frameId?: string
   elementId?: string
+  pageId?: string
+  x?: number
+  y?: number
+  elementOrigin?: { x: number; y: number }
+  snippet?: string
+}
+
+export interface NativeComment extends NativeCommentAnchor {
+  id: string
+  canvasId: string
   parentId?: string
   from: string
+  fromUserId?: string
   text: string
   at: number
+  resolvedBy?: string
   resolvedAt?: number
 }
 

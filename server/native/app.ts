@@ -19,7 +19,15 @@ import {
 import { NodeFallback } from './fallback.ts'
 import { renderFrameImage } from './render.ts'
 import { id, now, openNativeDb, touchToken } from './db.ts'
-import type { FrameMeta, NativeCanvas, NativeComment, NativeComponent, NativeFrame, NativeToken } from './types.ts'
+import type {
+  FrameMeta,
+  NativeCanvas,
+  NativeComment,
+  NativeCommentAnchor,
+  NativeComponent,
+  NativeFrame,
+  NativeToken,
+} from './types.ts'
 import { NativeRooms } from './ws.ts'
 import type { IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
@@ -461,7 +469,10 @@ const tools: Record<string, Tool> = {
       const parentId = typeof args.comment_id === 'string' ? args.comment_id : ''
       const body = typeof args.text === 'string' ? args.text : typeof args.body === 'string' ? args.body : ''
       if (!parentId || !body) return failure('comment_id and text are required')
-      return json(db.addComment(canvas.id, body, agent.name, parentId))
+      const reply = db.addComment(canvas.id, body, agent.name, parentId)
+      if (!reply) return failure('thread resolved, missing or empty text')
+      broadcastComment(reply)
+      return json(reply)
     },
   },
   get_feedback: {
@@ -817,7 +828,9 @@ const tools: Record<string, Tool> = {
     inputSchema: schema({ comment_id: stringSchema('Comment id') }, ['comment_id']),
     run: (args) => {
       const comment = typeof args.comment_id === 'string' ? db.resolveComment(args.comment_id) : undefined
-      return comment ? json({ ok: true, comment }) : failure(`no comment ${String(args.comment_id)}`)
+      if (!comment) return failure(`no comment ${String(args.comment_id)}`)
+      for (const entry of db.commentThread(comment)) broadcastComment(entry)
+      return json({ ok: true, comment })
     },
   },
   list_guidelines: {
@@ -1880,7 +1893,13 @@ const webOwnerId = 'native-local-user'
 
 rooms.initCanvas = (canvasId) => {
   const canvas = db.getCanvas(canvasId)
-  return canvas ? { canvas: wireCanvas(canvas), loadedPageIds: canvas.pages.map((page) => page.id) } : undefined
+  return canvas
+    ? {
+        canvas: wireCanvas(canvas),
+        loadedPageIds: canvas.pages.map((page) => page.id),
+        comments: db.listComments(canvas.id, undefined, true),
+      }
+    : undefined
 }
 
 const webAuth = (c: Context): Response | undefined =>
@@ -2157,18 +2176,28 @@ app.delete('/api/canvases/:id/tokens/:name', (c) => {
   return c.json({ tokens: canvas.tokens })
 })
 
-const wireComment = (comment: NativeComment) => ({
-  id: comment.id,
-  canvasId: comment.canvasId,
-  ...(comment.frameId ? { frameId: comment.frameId } : {}),
-  ...(comment.elementId ? { elementId: comment.elementId } : {}),
-  ...(comment.parentId ? { parentId: comment.parentId } : {}),
-  snippet: '',
-  from: comment.from,
-  text: comment.text,
-  at: comment.at,
-  ...(comment.resolvedAt ? { resolvedAt: comment.resolvedAt, resolvedBy: comment.from } : {}),
+const wireComment = (comment: NativeComment) => comment
+
+const commentAnchor = (body: Record<string, unknown>): NativeCommentAnchor => ({
+  ...(typeof body.elementId === 'string' && body.elementId ? { elementId: body.elementId } : {}),
+  ...(typeof body.pageId === 'string' && body.pageId ? { pageId: body.pageId } : {}),
+  ...(Number.isFinite(body.x) ? { x: Number(body.x) } : {}),
+  ...(Number.isFinite(body.y) ? { y: Number(body.y) } : {}),
+  ...(typeof body.elementOrigin === 'object' &&
+  body.elementOrigin !== null &&
+  Number.isFinite((body.elementOrigin as { x?: unknown }).x) &&
+  Number.isFinite((body.elementOrigin as { y?: unknown }).y)
+    ? {
+        elementOrigin: {
+          x: Number((body.elementOrigin as { x: unknown }).x),
+          y: Number((body.elementOrigin as { y: unknown }).y),
+        },
+      }
+    : {}),
+  snippet: typeof body.snippet === 'string' ? body.snippet : '',
 })
+
+const broadcastComment = (comment: NativeComment) => rooms.broadcast(comment.canvasId, { type: 'comment', comment })
 
 app.get('/api/canvases/:id/comments', (c) => {
   const denied = webAuth(c)
@@ -2195,20 +2224,90 @@ app.post('/api/frames/:id/comments', async (c) => {
   if (!frame) return c.json({ error: 'not found' }, 404)
   const body = await readJsonBody(c.req)
   if (typeof body.text !== 'string' || !body.text.trim()) return c.json({ error: 'text is required' }, 400)
+  if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) return c.json({ error: 'x and y must be numbers' }, 400)
   const comment = db.addComment(
     frame.canvasId,
     body.text,
     actor?.name ?? 'local',
     typeof body.parentId === 'string' ? body.parentId : undefined,
+    { ...commentAnchor(body), frameId: frame.id },
+    actor?.userId,
   )
+  if (!comment) return c.json({ error: 'empty text' }, 400)
+  broadcastComment(comment)
   return c.json(wireComment(comment))
+})
+
+/* a comment pinned to a point on the canvas (world coordinates on one of its
+   pages) rather than to an element in a frame */
+app.post('/api/canvases/:id/comments', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const actor = requireWebActor(c)
+  const canvas = db.getCanvas(c.req.param('id'))
+  if (!canvas) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (typeof body.text !== 'string' || !body.text.trim()) return c.json({ error: 'text is required' }, 400)
+  if (typeof body.pageId !== 'string' || !canvas.pages.some((page) => page.id === body.pageId))
+    return c.json({ error: 'page not found' }, 400)
+  if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) return c.json({ error: 'x and y must be numbers' }, 400)
+  const comment = db.addComment(
+    canvas.id,
+    body.text,
+    actor?.name ?? 'local',
+    undefined,
+    { pageId: body.pageId as string, x: Number(body.x), y: Number(body.y), snippet: '' },
+    actor?.userId,
+  )
+  if (!comment) return c.json({ error: 'empty text' }, 400)
+  broadcastComment(comment)
+  return c.json(wireComment(comment))
+})
+
+app.post('/api/comments/:id/replies', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const actor = requireWebActor(c)
+  const parent = db.getComment(c.req.param('id'))
+  if (!parent) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  if (typeof body.text !== 'string' || !body.text.trim()) return c.json({ error: 'text is required' }, 400)
+  const reply = db.addComment(parent.canvasId, body.text, actor?.name ?? 'local', parent.id, undefined, actor?.userId)
+  if (!reply) return c.json({ error: 'thread resolved or empty text' }, 409)
+  broadcastComment(reply)
+  return c.json(wireComment(reply))
+})
+
+/* drag a thread's pin somewhere else: onto an element, a frame as a whole or
+   the canvas. The whole thread moves. */
+app.patch('/api/comments/:id/anchor', async (c) => {
+  const denied = webAuth(c)
+  if (denied) return denied
+  const found = db.getComment(c.req.param('id'))
+  if (!found) return c.json({ error: 'not found' }, 404)
+  const body = await readJsonBody(c.req)
+  let anchor: NativeCommentAnchor
+  if (typeof body.frameId === 'string') {
+    if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) return c.json({ error: 'x and y must be numbers' }, 400)
+    anchor = { ...commentAnchor(body), frameId: body.frameId }
+  } else if (typeof body.pageId === 'string') {
+    if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) return c.json({ error: 'x and y must be numbers' }, 400)
+    anchor = { pageId: body.pageId, x: Number(body.x), y: Number(body.y), snippet: '' }
+  } else return c.json({ error: 'frameId or pageId required' }, 400)
+  const moved = db.moveComment(found.id, anchor)
+  if (!moved) return c.json({ error: 'frame or page not found' }, 404)
+  for (const entry of db.commentThread(moved)) broadcastComment(entry)
+  return c.json(wireComment(moved))
 })
 
 app.post('/api/comments/:id/resolve', (c) => {
   const denied = webAuth(c)
   if (denied) return denied
-  const comment = db.resolveComment(c.req.param('id'))
-  return comment ? c.json(wireComment(comment)) : c.json({ error: 'not found' }, 404)
+  const actor = requireWebActor(c)
+  const comment = db.resolveComment(c.req.param('id'), actor?.name)
+  if (!comment) return c.json({ error: 'not found' }, 404)
+  for (const entry of db.commentThread(comment)) broadcastComment(entry)
+  return c.json(wireComment(comment))
 })
 
 app.post('/api/comments/:id/reopen', (c) => {

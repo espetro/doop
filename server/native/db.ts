@@ -7,6 +7,7 @@ import type {
   NativeAsset,
   NativeCanvas,
   NativeComment,
+  NativeCommentAnchor,
   NativeFrame,
   NativeSession,
   NativeToken,
@@ -56,6 +57,26 @@ interface FrameRow {
   created_at: number
   updated_at: number
   updated_by: string
+}
+
+interface CommentRow {
+  id: string
+  canvas_id: string
+  frame_id: string | null
+  element_id: string | null
+  page_id: string | null
+  x: number | null
+  y: number | null
+  element_origin_x: number | null
+  element_origin_y: number | null
+  snippet: string | null
+  parent_id: string | null
+  author: string
+  author_user_id: string | null
+  body: string
+  at: number
+  resolved_at: number | null
+  resolved_by: string | null
 }
 
 export class NativeDb {
@@ -117,11 +138,19 @@ CREATE TABLE IF NOT EXISTS comments (
   canvas_id TEXT NOT NULL,
   frame_id TEXT,
   element_id TEXT,
+  page_id TEXT,
+  x REAL,
+  y REAL,
+  element_origin_x REAL,
+  element_origin_y REAL,
+  snippet TEXT NOT NULL DEFAULT '',
   parent_id TEXT,
   author TEXT NOT NULL,
+  author_user_id TEXT,
   body TEXT NOT NULL,
   at INTEGER NOT NULL,
-  resolved_at INTEGER
+  resolved_at INTEGER,
+  resolved_by TEXT
 );
 CREATE TABLE IF NOT EXISTS cli_codes (
   code TEXT PRIMARY KEY,
@@ -147,6 +176,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     this.ensureColumn('canvases', 'token_themes', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('canvases', 'guidelines', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('canvases', '`references`', "TEXT NOT NULL DEFAULT '[]'")
+    this.ensureColumn('comments', 'page_id', 'TEXT')
+    this.ensureColumn('comments', 'x', 'REAL')
+    this.ensureColumn('comments', 'y', 'REAL')
+    this.ensureColumn('comments', 'element_origin_x', 'REAL')
+    this.ensureColumn('comments', 'element_origin_y', 'REAL')
+    this.ensureColumn('comments', 'snippet', "TEXT NOT NULL DEFAULT ''")
+    this.ensureColumn('comments', 'author_user_id', 'TEXT')
+    this.ensureColumn('comments', 'resolved_by', 'TEXT')
     this.db.exec(`CREATE TABLE IF NOT EXISTS frame_versions (
       frame_id TEXT NOT NULL,
       version INTEGER NOT NULL,
@@ -405,73 +442,176 @@ CREATE TABLE IF NOT EXISTS sessions (
     return { token: row.token, canvasId: row.canvas_id, expiresAt: row.expires_at, used: true }
   }
 
-  listComments(canvasId: string, frameId?: string, includeResolved = false): NativeComment[] {
-    const rows = this.db.prepare('SELECT * FROM comments WHERE canvas_id = ? ORDER BY at').all(canvasId) as {
-      id: string
-      canvas_id: string
-      frame_id: string | null
-      element_id: string | null
-      parent_id: string | null
-      author: string
-      body: string
-      at: number
-      resolved_at: number | null
-    }[]
-    return rows
-      .filter((row) => (!frameId || row.frame_id === frameId) && (includeResolved || row.resolved_at === null))
-      .map((row) => ({
-        id: row.id,
-        canvasId: row.canvas_id,
-        ...(row.frame_id ? { frameId: row.frame_id } : {}),
-        ...(row.element_id ? { elementId: row.element_id } : {}),
-        ...(row.parent_id ? { parentId: row.parent_id } : {}),
-        from: row.author,
-        text: row.body,
-        at: row.at,
-        ...(row.resolved_at ? { resolvedAt: row.resolved_at } : {}),
-      }))
+  private commentOf(row: CommentRow): NativeComment {
+    return {
+      id: row.id,
+      canvasId: row.canvas_id,
+      ...(row.frame_id ? { frameId: row.frame_id } : {}),
+      ...(row.element_id ? { elementId: row.element_id } : {}),
+      ...(row.page_id ? { pageId: row.page_id } : {}),
+      ...(row.x !== null ? { x: row.x } : {}),
+      ...(row.y !== null ? { y: row.y } : {}),
+      ...(row.element_origin_x !== null && row.element_origin_y !== null
+        ? { elementOrigin: { x: row.element_origin_x, y: row.element_origin_y } }
+        : {}),
+      snippet: row.snippet ?? '',
+      ...(row.parent_id ? { parentId: row.parent_id } : {}),
+      from: row.author,
+      ...(row.author_user_id ? { fromUserId: row.author_user_id } : {}),
+      text: row.body,
+      at: row.at,
+      ...(row.resolved_at ? { resolvedAt: row.resolved_at } : {}),
+      ...(row.resolved_by ? { resolvedBy: row.resolved_by } : {}),
+    }
   }
 
-  resolveComment(commentId: string): NativeComment | undefined {
-    this.db.prepare('UPDATE comments SET resolved_at = ? WHERE id = ?').run(now(), commentId)
-    const row = this.db.prepare('SELECT canvas_id FROM comments WHERE id = ?').get(commentId) as
-      { canvas_id: string } | undefined
-    return row
-      ? this.listComments(row.canvas_id, undefined, true).find((comment) => comment.id === commentId)
-      : undefined
+  private writeComment(comment: NativeComment): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO comments
+       (id,canvas_id,frame_id,element_id,page_id,x,y,element_origin_x,element_origin_y,snippet,parent_id,author,author_user_id,body,at,resolved_at,resolved_by)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        comment.id,
+        comment.canvasId,
+        comment.frameId ?? null,
+        comment.elementId ?? null,
+        comment.pageId ?? null,
+        comment.x ?? null,
+        comment.y ?? null,
+        comment.elementOrigin?.x ?? null,
+        comment.elementOrigin?.y ?? null,
+        comment.snippet ?? '',
+        comment.parentId ?? null,
+        comment.from,
+        comment.fromUserId ?? null,
+        comment.text,
+        comment.at,
+        comment.resolvedAt ?? null,
+        comment.resolvedBy ?? null,
+      )
+  }
+
+  private anchorOf(comment: NativeComment): NativeCommentAnchor {
+    return {
+      ...(comment.frameId ? { frameId: comment.frameId } : {}),
+      ...(comment.elementId ? { elementId: comment.elementId } : {}),
+      ...(comment.pageId ? { pageId: comment.pageId } : {}),
+      ...(comment.x !== undefined ? { x: comment.x } : {}),
+      ...(comment.y !== undefined ? { y: comment.y } : {}),
+      ...(comment.elementOrigin ? { elementOrigin: comment.elementOrigin } : {}),
+      snippet: comment.snippet ?? '',
+    }
+  }
+
+  private withAnchor(comment: NativeComment, anchor: NativeCommentAnchor): NativeComment {
+    const {
+      frameId: _frameId,
+      elementId: _elementId,
+      pageId: _pageId,
+      x: _x,
+      y: _y,
+      elementOrigin: _elementOrigin,
+      snippet: _snippet,
+      ...rest
+    } = comment
+    return { ...rest, ...anchor, snippet: anchor.snippet ?? '' }
+  }
+
+  listComments(canvasId: string, frameId?: string, includeResolved = false): NativeComment[] {
+    const rows = this.db
+      .prepare('SELECT * FROM comments WHERE canvas_id = ? ORDER BY at DESC')
+      .all(canvasId) as unknown as CommentRow[]
+    return rows
+      .filter((row) => (!frameId || row.frame_id === frameId) && (includeResolved || row.resolved_at === null))
+      .map((row) => this.commentOf(row))
+  }
+
+  getComment(commentId: string): NativeComment | undefined {
+    const row = this.db.prepare('SELECT * FROM comments WHERE id = ?').get(commentId) as CommentRow | undefined
+    return row ? this.commentOf(row) : undefined
+  }
+
+  commentRoot(commentId: string): NativeComment | undefined {
+    const found = this.getComment(commentId)
+    if (!found) return undefined
+    return found.parentId ? this.getComment(found.parentId) : found
+  }
+
+  commentThread(comment: NativeComment): NativeComment[] {
+    const rootId = comment.parentId ?? comment.id
+    return this.listComments(comment.canvasId, undefined, true)
+      .filter((entry) => entry.id === rootId || entry.parentId === rootId)
+      .sort((a, b) => a.at - b.at)
+  }
+
+  resolveComment(commentId: string, resolvedBy?: string): NativeComment | undefined {
+    const found = this.getComment(commentId)
+    if (!found) return undefined
+    if (found.resolvedAt) return found
+    const at = now()
+    const closing = found.parentId
+      ? [found]
+      : this.commentThread(found).filter(
+          (entry) => entry.id === found.id || (entry.parentId === found.id && !entry.resolvedAt),
+        )
+    for (const entry of closing) {
+      entry.resolvedAt = at
+      if (resolvedBy) entry.resolvedBy = resolvedBy
+      this.writeComment(entry)
+    }
+    return this.getComment(commentId)
   }
 
   deleteComment(commentId: string): void {
     this.db.prepare('DELETE FROM comments WHERE id = ?').run(commentId)
   }
 
-  addComment(canvasId: string, text: string, author: string, parentId?: string): NativeComment {
-    const parent = parentId ? this.listComments(canvasId).find((comment) => comment.id === parentId) : undefined
+  addComment(
+    canvasId: string,
+    text: string,
+    author: string,
+    parentId?: string,
+    anchor: NativeCommentAnchor = {},
+    fromUserId?: string,
+  ): NativeComment | undefined {
+    const root = parentId ? this.commentRoot(parentId) : undefined
+    if (parentId && (!root || root.canvasId !== canvasId || root.resolvedAt)) return undefined
+    const latest = this.db.prepare('SELECT MAX(at) AS latest FROM comments WHERE canvas_id = ?').get(canvasId) as
+      { latest: number | null } | undefined
     const comment: NativeComment = {
       id: id('cm'),
       canvasId,
-      ...(parent?.frameId ? { frameId: parent.frameId } : {}),
-      ...(parent?.elementId ? { elementId: parent.elementId } : {}),
-      ...(parentId ? { parentId } : {}),
+      ...(root ? this.anchorOf(root) : anchor),
+      ...(root ? { parentId: root.id } : {}),
       from: author,
-      text,
-      at: now(),
+      ...(fromUserId ? { fromUserId } : {}),
+      text: text.trim(),
+      at: Math.max(now(), (latest?.latest ?? 0) + 1),
     }
-    this.db
-      .prepare(
-        'INSERT INTO comments (id,canvas_id,frame_id,element_id,parent_id,author,body,at,resolved_at) VALUES (?,?,?,?,?,?,?,?,NULL)',
-      )
-      .run(
-        comment.id,
-        canvasId,
-        comment.frameId ?? null,
-        comment.elementId ?? null,
-        parentId ?? null,
-        author,
-        text,
-        comment.at,
-      )
+    if (!comment.text) return undefined
+    this.writeComment(comment)
     return comment
+  }
+
+  moveComment(commentId: string, anchor: NativeCommentAnchor): NativeComment | undefined {
+    const root = this.commentRoot(commentId)
+    if (!root) return undefined
+    if (anchor.frameId) {
+      const frame = this.getFrame(anchor.frameId)
+      if (!frame || frame.canvasId !== root.canvasId) return undefined
+    } else if (anchor.pageId) {
+      const canvas = this.getCanvas(root.canvasId)
+      if (!canvas?.pages.some((page) => page.id === anchor.pageId)) return undefined
+    } else return undefined
+    let moved: NativeComment | undefined
+    for (const entry of this.commentThread(root)) {
+      const next = this.withAnchor(entry, anchor)
+      this.writeComment(next)
+      if (entry.id === root.id) moved = next
+    }
+    return moved
   }
 
   private userOf(row: {
