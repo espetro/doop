@@ -41,6 +41,16 @@ const ORIGIN = (process.env.DOOP_NATIVE_ORIGIN ?? `http://localhost:${PORT}`).re
 // eslint-disable-next-line no-restricted-syntax -- the native executable cannot import the production environment graph
 const DEV_KEY = process.env.DOOP_NATIVE_DEV_KEY ?? 'dpk_dev_local'
 
+/* machine-parseable usage metrics: one line per event on stdout, which oxmgr
+   captures with timestamps. The sampler in scripts/metrics-summary.mjs reads
+   these to compare the native server against an upstream baseline phase. */
+const metricsLog = (kind: string, fields: Record<string, string | number>): void => {
+  const pairs = Object.entries(fields)
+    .map(([key, value]) => `${key}=${typeof value === 'string' && /\s/.test(value) ? JSON.stringify(value) : value}`)
+    .join(' ')
+  console.log(`[metrics] ts=${now()} kind=${kind} ${pairs}`)
+}
+
 const db = openNativeDb()
 // eslint-disable-next-line no-restricted-syntax -- the native executable cannot import the production environment graph
 const nativeCookieSecret = process.env.BETTER_AUTH_SECRET ?? randomBytes(32).toString('base64url')
@@ -1403,6 +1413,7 @@ const rpcResult = async (method: string, params: Record<string, unknown>, agent:
   const name = typeof params.name === 'string' ? params.name : ''
   const tool = tools[name]
   if (!tool) throw new Error(`Unknown tool ${name}`)
+  const toolStarted = now()
   if (fallbackToolNames.has(name)) {
     try {
       const inputArgs =
@@ -1416,7 +1427,10 @@ const rpcResult = async (method: string, params: Record<string, unknown>, agent:
         agent.key,
         fallbackSessionForAgent(agent),
       )
-      if (forwarded !== undefined) return forwarded
+      if (forwarded !== undefined) {
+        metricsLog('mcp-fallback', { tool: name, ms: now() - toolStarted })
+        return forwarded
+      }
     } catch (error) {
       return failure(
         `system-node fallback could not complete ${name}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1427,10 +1441,23 @@ const rpcResult = async (method: string, params: Record<string, unknown>, agent:
     params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
       ? (params.arguments as Record<string, unknown>)
       : {}
-  return await tool.run(args, agent)
+  const result = await tool.run(args, agent)
+  metricsLog('mcp', { tool: name, ms: now() - toolStarted })
+  return result
 }
 
 const app = new Hono({ router: new TrieRouter() })
+
+app.use('/api/*', async (c, next) => {
+  const started = now()
+  await next()
+  metricsLog('req', {
+    method: c.req.method,
+    path: new URL(c.req.url).pathname,
+    status: c.res.status,
+    ms: now() - started,
+  })
+})
 
 app.onError((error, c) => {
   const message = error instanceof Error ? error.message : String(error)
@@ -2404,7 +2431,14 @@ app.all('/api/*', async (c) => {
   }
   const method = c.req.method.toUpperCase()
   const body = method === 'GET' || method === 'HEAD' ? undefined : Buffer.from(await c.req.arrayBuffer())
+  const forwardStarted = now()
   const response = await fetch(target, { method, headers, ...(body ? { body } : {}) })
+  metricsLog('fallback', {
+    method,
+    path: incoming.pathname,
+    status: response.status,
+    ms: now() - forwardStarted,
+  })
   const responseHeaders = new Headers(response.headers)
   responseHeaders.delete('content-encoding')
   responseHeaders.delete('content-length')
