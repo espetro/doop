@@ -48,6 +48,7 @@ const ROUTES = [
   '/api/auth/admin/impersonate-user',
   '/api/auth/admin/stop-impersonating',
   '/api/auth/admin/unban-user',
+  '/api/auth/get-session',
   '/api/auth/mcp/authorize',
   '/api/automations',
   '/api/automations/:id',

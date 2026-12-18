@@ -19,6 +19,7 @@ import {
 } from './actorReads'
 import { useStore } from './store'
 import { noteTheirSave } from './theirSaves'
+import { websocketSessionMissing } from './websocketSession'
 
 let views: ReturnType<typeof startViewportReads> | undefined
 const viewReadsOff = new Set<string>()
@@ -142,12 +143,19 @@ function open() {
       return
     }
     if (ev.code === 4401) {
-      /* session expired or missing — reload lands on the sign-in page */
-      currentCanvasId = null
-      location.reload()
-      return
-    }
-    if (ev.code === 4403) {
+      /* The room and the page can disagree about the session while cookies or
+         an expired login settle. Reload only after a fresh auth read confirms
+         it is missing; otherwise this close is retried like any other, rather
+         than throwing the page into a reload loop (seen on iOS). */
+      void websocketSessionMissing().then((missing) => {
+        if (!missing) return
+        /* the answer can arrive after a retry has already recovered, or after
+           navigation disconnected this socket: only the still-current failed
+           connection may turn its own 4401 into a reload */
+        if (socket !== s || currentCanvasId !== canvasId) return
+        location.reload()
+      })
+    } else if (ev.code === 4403) {
       /* the owner locked this canvas — retrying would loop forever */
       currentCanvasId = null
       location.href = '/'
